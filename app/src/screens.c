@@ -2159,7 +2159,7 @@ bool screens_action(InputAction act)
         if (s_item_row == 0) {
             if (act == ACT_LEFT && s_item_col > 0) s_item_col--;
             else if (act == ACT_RIGHT && s_item_col == 0) s_item_col = 1;
-            else if (act == ACT_DOWN && shots > 0) {
+            else if (act == ACT_UP && shots > 0) {
                 s_item_row = 1;
                 if (s_item_shot >= shots) s_item_shot = 0;
             } else if (act == ACT_CONFIRM) {
@@ -2168,7 +2168,7 @@ bool screens_action(InputAction act)
                 else start_download("");
             }
         } else {
-            if (act == ACT_UP) s_item_row = 0;
+            if (act == ACT_DOWN) s_item_row = 0;
             else if (act == ACT_LEFT && s_item_shot > 0) s_item_shot--;
             else if (act == ACT_RIGHT && s_item_shot + 1 < shots) s_item_shot++;
             else if (act == ACT_CONFIRM && shots > 0) s_view = s_item_shot;
