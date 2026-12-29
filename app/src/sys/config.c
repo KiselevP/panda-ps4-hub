@@ -31,6 +31,7 @@ void cfg_load(void)
         else if (!strcmp(line, "keep_pkg")) g_cfg.keep_pkg = atoi(v) != 0;
         else if (!strcmp(line, "manual_inst")) g_cfg.manual_inst = atoi(v) != 0;
         else if (!strcmp(line, "debug")) g_cfg.debug = atoi(v) != 0;
+        else if (!strcmp(line, "confirm_btn") && atoi(v) >= 0 && atoi(v) <= 2) g_cfg.confirm_btn = atoi(v);
         else if (!strcmp(line, "rt_pk")) cfg_set_rt_pk(v);
         else if (!strcmp(line, "bt_down")) g_cfg.bt_down = atoi(v) > 0 ? atoi(v) : 0;
         else if (!strcmp(line, "bt_up")) g_cfg.bt_up = atoi(v) < -1 ? -1 : atoi(v);
@@ -59,17 +60,17 @@ void cfg_load(void)
         }
     }
     free(txt);
-    log_printf("config: dl_root='%s' keep_pkg=%d debug=%d rt_pk=%s dl_dir='%s' net0=%d %s", g_cfg.dl_root, g_cfg.keep_pkg, g_cfg.debug, g_cfg.rt_pk[0] ? "задан" : "нет", g_cfg.dl_dir, g_cfg.net[0].type, g_cfg.net[0].host);
+    log_printf("config: dl_root='%s' keep_pkg=%d debug=%d confirm_btn=%d rt_pk=%s dl_dir='%s' net0=%d %s", g_cfg.dl_root, g_cfg.keep_pkg, g_cfg.debug, g_cfg.confirm_btn, g_cfg.rt_pk[0] ? "задан" : "нет", g_cfg.dl_dir, g_cfg.net[0].type, g_cfg.net[0].host);
 }
 
 void cfg_save(void)
 {
     char buf[4096];
     size_t n = 0;
-    int w = snprintf(buf, sizeof buf, "dl_root=%s\ndl_dir=%s\nkeep_pkg=%d\nmanual_inst=%d\nrt_pk=%s\ndebug=%d\n"
+    int w = snprintf(buf, sizeof buf, "dl_root=%s\ndl_dir=%s\nkeep_pkg=%d\nmanual_inst=%d\nrt_pk=%s\ndebug=%d\nconfirm_btn=%d\n"
                      "bt_down=%d\nbt_up=%d\nbt_conns=%d\nbt_dht=%d\nbt_pex=%d\nbt_utp=%d\nbt_upnp=%d\n"
                      "dl_max=%d\nseed_ratio=%d\nseed_min=%d\n",
-                     g_cfg.dl_root, g_cfg.dl_dir, g_cfg.keep_pkg ? 1 : 0, g_cfg.manual_inst ? 1 : 0, g_cfg.rt_pk, g_cfg.debug ? 1 : 0,
+                     g_cfg.dl_root, g_cfg.dl_dir, g_cfg.keep_pkg ? 1 : 0, g_cfg.manual_inst ? 1 : 0, g_cfg.rt_pk, g_cfg.debug ? 1 : 0, g_cfg.confirm_btn,
                      g_cfg.bt_down, g_cfg.bt_up, g_cfg.bt_conns, g_cfg.bt_dht, g_cfg.bt_pex, g_cfg.bt_utp, g_cfg.bt_upnp,
                      g_cfg.dl_max, g_cfg.seed_ratio, g_cfg.seed_min);
     if (w > 0) n = (size_t)w < sizeof buf ? (size_t)w : sizeof buf - 1;

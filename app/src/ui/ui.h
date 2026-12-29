@@ -3,12 +3,19 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "app.h"
+#include "input.h"
 #include "ui/font.h"
 
 #define SIDEBAR_W   320
 #define HEADER_H    96
 #define FOOTER_H    76
 #define ROW_H       116
+
+typedef struct {
+    PadGlyph glyph;
+    PadGlyph glyph2;     /* вторая иконка для пар (например L1 / R1) или GLYPH_NONE */
+    const char *label;
+} UiHint;
 
 extern Font *g_font;
 extern Font *g_font_big;
@@ -19,6 +26,14 @@ void ui_draw(void);
 bool ui_save_bmp(const char *path);
 void ui_draw_screen(void);
 bool screens_fullscreen(void);   /* открыт скриншот — без сайдбара */
+
+int    ui_nav_count(void);
+Screen ui_nav_screen(int idx);
+int    ui_nav_index(Screen s);
+
+int  ui_pad_icon(int x, int y, PadGlyph g);
+void ui_footer_hints(const UiHint *hints, int count);
+void ui_sidebar_footer(void);
 
 void ui_fill(SDL_Rect r, uint32_t rgb);
 void ui_fill_a(SDL_Rect r, uint32_t rgb, int alpha);

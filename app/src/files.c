@@ -266,33 +266,36 @@ void files_ime_done(bool mkdir, const char *text)
 
 /* ---------- клавиши ---------- */
 
-bool files_key(int key)
+bool files_action(InputAction act)
 {
     if (s_busy == 2) {
-        if (key == SDLK_ESCAPE) { s_stop = true; app_status("Останавливаю…"); }
+        if (act == ACT_BACK) { s_stop = true; app_status("Останавливаю…"); }
         return true;
     }
     if (s_menu_sel >= 0) {
-        if (key == SDLK_UP) { s_menu_sel = (s_menu_sel + s_menu_n - 1) % s_menu_n; s_del_until = 0; }
-        else if (key == SDLK_DOWN) { s_menu_sel = (s_menu_sel + 1) % s_menu_n; s_del_until = 0; }
-        else if (key == SDLK_ESCAPE || key == SDLK_s) s_menu_sel = -1;
-        else if (key == SDLK_RETURN) menu_do(s_menu[s_menu_sel]);
+        if (act == ACT_UP) { s_menu_sel = (s_menu_sel + s_menu_n - 1) % s_menu_n; s_del_until = 0; }
+        else if (act == ACT_DOWN) { s_menu_sel = (s_menu_sel + 1) % s_menu_n; s_del_until = 0; }
+        else if (act == ACT_BACK || act == ACT_OPTIONS || act == ACT_SQUARE) s_menu_sel = -1;
+        else if (act == ACT_CONFIRM) menu_do(s_menu[s_menu_sel]);
         return true;
     }
-    if (s_busy == 1) return key != SDLK_ESCAPE || s_cwd[0];
+    if (s_busy == 1) {
+        if (!s_cwd[0] && (act == ACT_BACK || act == ACT_LEFT)) return false;
+        return true;
+    }
     int n = count();
-    if (key == SDLK_UP && s_sel > 0) s_sel--;
-    else if (key == SDLK_DOWN && s_sel + 1 < n) s_sel++;
-    else if (key == SDLK_PAGEUP) s_sel = s_sel > 10 ? s_sel - 10 : 0;
-    else if (key == SDLK_PAGEDOWN && n) s_sel = s_sel + 10 < n ? s_sel + 10 : n - 1;
-    else if (key == SDLK_t) relist();
-    else if (key == SDLK_s) menu_open();
-    else if (key == SDLK_RETURN && n) {
+    if (act == ACT_UP && s_sel > 0) s_sel--;
+    else if (act == ACT_DOWN && s_sel + 1 < n) s_sel++;
+    else if (act == ACT_L2) s_sel = s_sel > 10 ? s_sel - 10 : 0;
+    else if (act == ACT_R2 && n) s_sel = s_sel + 10 < n ? s_sel + 10 : n - 1;
+    else if (act == ACT_TRIANGLE) relist();
+    else if (act == ACT_OPTIONS || act == ACT_SQUARE) menu_open();
+    else if (act == ACT_CONFIRM && n) {
         char p[384];
         sel_path(p, sizeof p);
         if (sel_dir()) go(p);
         else menu_open();   /* для файла — сразу меню: «Установить» у PKG первым */
-    } else if (key == SDLK_ESCAPE) {
+    } else if (act == ACT_BACK || act == ACT_LEFT) {
         if (!s_cwd[0]) return false;
         go_up();
     }
@@ -339,15 +342,16 @@ void files_draw(void)
     y += 48;
 
     if (s_busy == 1 && !n) { ui_spinner(x + w / 2, y + 120, COLOR_ACCENT); }
-    else if (!n) ui_text(x + 28, y + 20, s_err[0] ? COLOR_ERR : COLOR_DIM, s_err[0] ? s_err : "Папка пуста — □ меню: создать папку, вставить");
+    else if (!n) ui_text(x + 28, y + 20, s_err[0] ? COLOR_ERR : COLOR_DIM, s_err[0] ? s_err : "Папка пуста — нажмите OPTIONS для меню");
 
     if (s_sel < s_top) s_top = s_sel;
     if (s_sel >= s_top + vis) s_top = s_sel - vis + 1;
     for (int i = s_top; i < n && i < s_top + vis; i++) {
         SDL_Rect r = { x, y + (i - s_top) * ROW, w, ROW - 8 };
         bool sel = i == s_sel;
-        ui_round(r, 14, sel ? COLOR_PANEL2 : COLOR_PANEL);
-        if (sel) ui_round((SDL_Rect){ r.x, r.y + 14, 5, r.h - 28 }, 2, COLOR_ACCENT);
+        bool active_sel = sel && !g_app.sidebar_focus;
+        ui_round(r, 14, active_sel ? COLOR_PANEL2 : COLOR_PANEL);
+        if (sel) ui_round((SDL_Rect){ r.x, r.y + 14, 5, r.h - 28 }, 2, active_sel ? COLOR_ACCENT : COLOR_DIM);
         if (!s_cwd[0]) {
             ui_text(r.x + 28, r.y + 10, COLOR_TEXT, s_roots[i].label);
             ui_text_right(r.x + r.w - 28, r.y + 10, COLOR_DIM, s_roots[i].net ? "сеть  ›" : "›");
@@ -387,13 +391,38 @@ void files_draw(void)
             bool on = i == s_menu_sel;
             bool confirm = s_menu[i] == A_DELETE && s_del_until && (int32_t)(s_del_until - SDL_GetTicks()) > 0;
             if (on) ui_round(row, 16, confirm ? COLOR_ERR : COLOR_ACCENT);
+            char del_txt[64];
+            if (confirm) snprintf(del_txt, sizeof del_txt, "Точно удалить? %s ещё раз", input_confirm_sym(g_cfg.confirm_btn));
             ui_text(row.x + 24, row.y + 13, on ? 0xffffff : s_menu[i] == A_DELETE ? COLOR_ERR : COLOR_TEXT,
-                    confirm ? "Точно удалить? ✕ ещё раз" : A_NAME[s_menu[i]]);
+                    confirm ? del_txt : A_NAME[s_menu[i]]);
         }
-        ui_footer("✕ выбрать     ○ закрыть");
+        static const UiHint MH[] = {
+            { GLYPH_CONFIRM, GLYPH_NONE, "выбрать" },
+            { GLYPH_BACK,    GLYPH_NONE, "закрыть" },
+        };
+        ui_footer_hints(MH, 2);
         return;
     }
-    if (s_busy == 2) ui_footer(s_menu_sel < 0 ? "○ остановить" : "");
-    else if (!s_cwd[0]) ui_footer("✕ открыть     □ меню     △ обновить     L1 / R1 разделы");
-    else ui_footer("✕ открыть     □ меню     △ обновить     ○ назад");
+    if (s_busy == 2) {
+        static const UiHint BH[] = { { GLYPH_BACK, GLYPH_NONE, "остановить" } };
+        if (s_menu_sel < 0) ui_footer_hints(BH, 1);
+        else ui_footer("");
+    } else if (!s_cwd[0]) {
+        static const UiHint RH[] = {
+            { GLYPH_CONFIRM,  GLYPH_NONE, "открыть" },
+            { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+            { GLYPH_TRIANGLE, GLYPH_NONE, "обновить" },
+            { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+        };
+        ui_footer_hints(RH, 4);
+    } else {
+        static const UiHint FH[] = {
+            { GLYPH_CONFIRM,  GLYPH_NONE, "открыть" },
+            { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+            { GLYPH_TRIANGLE, GLYPH_NONE, "обновить" },
+            { GLYPH_L2,       GLYPH_R2,   "±10" },
+            { GLYPH_BACK,     GLYPH_NONE, "наверх" },
+        };
+        ui_footer_hints(FH, 5);
+    }
 }

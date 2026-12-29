@@ -54,11 +54,15 @@ bool srv_take_search(char *out, int sz)
     return have;
 }
 
-enum { K_NONE = 0, K_UP, K_DOWN, K_OK, K_BACK, K_REFRESH, K_PREV, K_NEXT, K_L1, K_R1, K_SQUARE, K_L2, K_R2 };
+enum { K_NONE = 0, K_UP, K_DOWN, K_OK, K_BACK, K_REFRESH, K_PREV, K_NEXT, K_L1, K_R1, K_SQUARE, K_L2, K_R2, K_OPTIONS };
 
 static const struct { const char *name; int code; } KEYS[] = {
     { "up", K_UP }, { "down", K_DOWN }, { "ok", K_OK }, { "back", K_BACK },
-    { "refresh", K_REFRESH }, { "prev", K_PREV }, { "next", K_NEXT }, { "left", K_PREV }, { "right", K_NEXT }, { "l", K_L1 }, { "r", K_R1 }, { "square", K_SQUARE }, { "l2", K_L2 }, { "r2", K_R2 },
+    { "refresh", K_REFRESH }, { "triangle", K_REFRESH },
+    { "prev", K_PREV }, { "next", K_NEXT }, { "left", K_PREV }, { "right", K_NEXT },
+    { "l", K_L1 }, { "l1", K_L1 }, { "r", K_R1 }, { "r1", K_R1 },
+    { "square", K_SQUARE }, { "l2", K_L2 }, { "r2", K_R2 },
+    { "options", K_OPTIONS }, { "opt", K_OPTIONS },
 };
 
 int srv_take_key(void)

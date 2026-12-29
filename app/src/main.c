@@ -11,8 +11,11 @@
 #include <orbis/libkernel.h>
 #include <orbis/SystemService.h>
 #include <orbis/Sysmodule.h>
+#include <orbis/Pad.h>
+#include <orbis/UserService.h>
 
 #include "app.h"
+#include "input.h"
 #include "screens.h"
 #include "ui/ui.h"
 #include "net/net.h"
@@ -65,17 +68,56 @@ static bool btn(int b)
     return now && !was;
 }
 
-static const int DIR_KEYS[4] = { SDLK_UP, SDLK_DOWN, SDLK_LEFT, SDLK_RIGHT };
+/* OpenOrbis SDL2 PS4_JoystickUpdate.ds4_map (подтверждено по .rodata libSDL2.a):
+   0=Cross, 1=Circle, 2=Square, 3=Triangle, 4=L1, 5=R1, 9=OPTIONS (0x0008), 18=L2, 19=R2. */
+#define PAD_BTN_OPTIONS 9
 
-static int hat_dir(void)
+/* В OpenOrbis SDL2 PS4_JoystickUpdate пропускает SDL_PrivateJoystickAxis при возврате стика
+   в [-1000..+1000], поэтому ось залипает после отпускания. Читаем левый стик напрямую
+   через уже открытый SDL2 дескриптор scePadGetHandle + scePadReadState (без scePadOpen). */
+static void read_left_stick(int16_t *lx, int16_t *ly)
 {
-    if (!pad) return -1;
+    static int32_t s_pad_handle = -1;
+    static bool s_handle_tried = false;
+    if (!s_handle_tried && pad) {
+        s_handle_tried = true;
+        int32_t uid = -1;
+        sceUserServiceInitialize(NULL);
+        if (sceUserServiceGetInitialUser(&uid) == 0 && uid >= 0) {
+            s_pad_handle = scePadGetHandle(uid, ORBIS_PAD_PORT_TYPE_STANDARD, 0);
+        }
+        if (s_pad_handle < 0 && sceUserServiceGetForegroundUser(&uid) == 0 && uid >= 0) {
+            s_pad_handle = scePadGetHandle(uid, ORBIS_PAD_PORT_TYPE_STANDARD, 0);
+        }
+        log_printf("pad direct handle=%d (uid=%d)", (int)s_pad_handle, (int)uid);
+    }
+    if (s_pad_handle >= 0) {
+        OrbisPadData pd;
+        memset(&pd, 0, sizeof pd);
+        if (scePadReadState(s_pad_handle, &pd) == 0) {
+            *lx = (int16_t)(((int)pd.leftStick.x - 128) * 256);
+            *ly = (int16_t)(((int)pd.leftStick.y - 128) * 256);
+            return;
+        }
+    }
+    *lx = (pad && SDL_JoystickNumAxes(pad) >= 2) ? SDL_JoystickGetAxis(pad, 0) : 0;
+    *ly = (pad && SDL_JoystickNumAxes(pad) >= 2) ? SDL_JoystickGetAxis(pad, 1) : 0;
+}
+
+#ifndef ORBIS_SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN
+#define ORBIS_SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN 1000
+#endif
+
+static uint8_t dpad_mask(void)
+{
+    if (!pad) return 0;
     int h = SDL_JoystickGetHat(pad, 0);
-    if (h & SDL_HAT_UP) return 0;
-    if (h & SDL_HAT_DOWN) return 1;
-    if (h & SDL_HAT_LEFT) return 2;
-    if (h & SDL_HAT_RIGHT) return 3;
-    return -1;
+    uint8_t m = 0;
+    if (h & SDL_HAT_UP)    m |= INPUT_DPAD_UP;
+    if (h & SDL_HAT_DOWN)  m |= INPUT_DPAD_DOWN;
+    if (h & SDL_HAT_LEFT)  m |= INPUT_DPAD_LEFT;
+    if (h & SDL_HAT_RIGHT) m |= INPUT_DPAD_RIGHT;
+    return m;
 }
 
 static void refresh_free(void)
@@ -87,6 +129,8 @@ static void open_screen(Screen s)
 {
     if (g_app.job) return;
     g_app.screen = s;
+    g_app.sidebar_focus = false;
+    g_app.sidebar_sel = ui_nav_index(s);
     if (s != SCREEN_ITEM) { g_app.sel = 0; g_app.scroll = 0; }
     if (s == SCREEN_CATALOG && !g_app.cat) screens_start_catalog(1);
     if (s == SCREEN_SETTINGS) { refresh_free(); screens_settings_refresh(); }
@@ -95,54 +139,64 @@ static void open_screen(Screen s)
     if (s == SCREEN_SEARCH && !g_app.search) g_app.sel = 0;
 }
 
-/* Разделы бокового меню по кругу; карточка игры и пустой Homebrew в круг не входят. */
-static void cycle_section(int dir)
+static InputAction map_sdl_key(int key)
 {
-    static const Screen order[] = { SCREEN_CATALOG, SCREEN_SEARCH, SCREEN_WISHLIST, SCREEN_DOWNLOADS, SCREEN_LIBRARY, SCREEN_FILES, SCREEN_SETTINGS };
-    int n = (int)(sizeof order / sizeof order[0]), cur = 0;
-    Screen s = g_app.screen == SCREEN_ITEM ? g_app.item_from : g_app.screen;
-    for (int i = 0; i < n; i++) if (order[i] == s) cur = i;
-    open_screen(order[(cur + dir + n) % n]);
+    switch (key) {
+    case SDLK_UP:           return ACT_UP;
+    case SDLK_DOWN:         return ACT_DOWN;
+    case SDLK_LEFT:         return ACT_LEFT;
+    case SDLK_RIGHT:        return ACT_RIGHT;
+    case SDLK_RETURN:       return ACT_CONFIRM;
+    case SDLK_ESCAPE:       return ACT_BACK;
+    case SDLK_s:            return ACT_SQUARE;
+    case SDLK_t:            return ACT_TRIANGLE;
+    case SDLK_o:
+    case SDLK_m:
+    case SDLK_TAB:          return ACT_OPTIONS;
+    case SDLK_LSHIFT:
+    case SDLK_LEFTBRACKET:  return ACT_L1;
+    case SDLK_RSHIFT:
+    case SDLK_RIGHTBRACKET: return ACT_R1;
+    case SDLK_PAGEUP:       return ACT_L2;
+    case SDLK_PAGEDOWN:     return ACT_R2;
+    default:                return ACT_NONE;
+    }
 }
 
-static void on_screen_key(int key)
+static void on_action(InputAction act)
 {
-    Screen s = g_app.screen;
-    if (key == SDLK_LSHIFT || key == SDLK_RSHIFT) { cycle_section(key == SDLK_RSHIFT ? 1 : -1); return; }
+    if (act == ACT_NONE || g_app.ime_open) return;
 
-    if (screens_key(key)) return;
-    if (s == SCREEN_FILES) { if (!files_key(key)) open_screen(SCREEN_CATALOG); return; }
-
-    if (s == SCREEN_DOWNLOADS) {
-        int n = dl_count();
-        if (key == SDLK_UP && g_app.sel > 0) g_app.sel--;
-        else if (key == SDLK_DOWN && g_app.sel + 1 < n) g_app.sel++;
-        else if (key == SDLK_RETURN && n) dl_pause(dl_get(g_app.sel));
-        else if (key == SDLK_ESCAPE) open_screen(SCREEN_CATALOG);
-        else if (key == SDLK_t && n) {
-            /* удаление стирает скачанное — только по второму △ в течение 4 с */
-            static uint32_t until;
-            static int which = -1;
-            if (which != g_app.sel || SDL_GetTicks() > until) {
-                which = g_app.sel;
-                until = SDL_GetTicks() + 4000;
-                app_error("Удалить загрузку и скачанные файлы? Нажмите △ ещё раз");
-                return;
+    if (g_app.sidebar_focus) {
+        int nav_n = ui_nav_count();
+        Screen cur = g_app.screen == SCREEN_ITEM ? g_app.item_from : g_app.screen;
+        if (act == ACT_UP) {
+            if (g_app.sidebar_sel > 0) g_app.sidebar_sel--;
+        } else if (act == ACT_DOWN) {
+            if (g_app.sidebar_sel + 1 < nav_n) g_app.sidebar_sel++;
+        } else if (act == ACT_CONFIRM || act == ACT_RIGHT) {
+            Screen target = ui_nav_screen(g_app.sidebar_sel);
+            if (target == g_app.screen) {
+                g_app.sidebar_focus = false;
+            } else {
+                open_screen(target);
             }
-            which = -1;
-            dl_remove(g_app.sel); app_status("Загрузка удалена"); if (g_app.sel >= dl_count()) g_app.sel = dl_count() - 1; if (g_app.sel < 0) g_app.sel = 0; }
+        } else if (act == ACT_BACK) {
+            g_app.sidebar_focus = false;
+            g_app.sidebar_sel = ui_nav_index(cur);
+        } else if (act == ACT_TRIANGLE) {
+            open_screen(SCREEN_SEARCH);
+            screens_open_search_ime();
+        }
         return;
     }
 
-    if (s == SCREEN_SETTINGS) {
-        if (key == SDLK_UP && g_app.sel > 0) g_app.sel--;
-        else if (key == SDLK_DOWN && g_app.sel + 1 < screens_settings_rows()) g_app.sel++;
-        else if (key == SDLK_RETURN || key == SDLK_LEFT || key == SDLK_RIGHT)
-            screens_settings_toggle(g_app.sel, key == SDLK_LEFT ? -1 : 1);
-        else if (key == SDLK_ESCAPE && screens_settings_back()) return;
+    bool handled = (g_app.screen == SCREEN_FILES) ? files_action(act) : screens_action(act);
+    if (!handled && (act == ACT_LEFT || act == ACT_BACK)) {
+        Screen cur = g_app.screen == SCREEN_ITEM ? g_app.item_from : g_app.screen;
+        g_app.sidebar_focus = true;
+        g_app.sidebar_sel = ui_nav_index(cur);
     }
-
-    if (key == SDLK_ESCAPE) open_screen(SCREEN_CATALOG);
 }
 
 /* musl внутри eboot: libc.threads_minus_1 (смещение 0xc в struct __libc). Потоки создаёт pthread
@@ -171,6 +225,12 @@ int main(int argc, char *argv[])
                sceSysmoduleLoadModule(ORBIS_SYSMODULE_JPEG_DEC),
                sceSysmoduleLoadModule(ORBIS_SYSMODULE_PNG_DEC));
     fw_detect();
+    {
+        int32_t enter_assign = 1; /* по умолчанию ✕ (западная раскладка) */
+        int rc = sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_ENTER_BUTTON_ASSIGN, &enter_assign);
+        if (rc == 0) input_set_system_circle_ok(enter_assign == 0);
+        log_printf("enter_button_assign=%d (rc=0x%x) circle_ok=%d", (int)enter_assign, (unsigned)rc, input_system_circle_ok() ? 1 : 0);
+    }
     net_init();
     srv_start();
 
@@ -221,7 +281,8 @@ int main(int argc, char *argv[])
     dl_restore();
     log_printf("loop");
 
-    uint32_t last_input = 0;
+    InputRepeat rep;
+    input_repeat_reset(&rep, -1);
     int frame = 0;
     upd_check(true);
 
@@ -231,7 +292,7 @@ int main(int argc, char *argv[])
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) g_app.quit = true;
-            else if (ev.type == SDL_KEYDOWN) { log_printf("sdl keydown %d", (int)ev.key.keysym.sym); on_screen_key(ev.key.keysym.sym); }
+            else if (ev.type == SDL_KEYDOWN) { log_printf("sdl keydown %d", (int)ev.key.keysym.sym); on_action(map_sdl_key(ev.key.keysym.sym)); }
         }
 
         screens_poll_jobs();
@@ -245,8 +306,6 @@ int main(int argc, char *argv[])
         static uint32_t ime_guard;
         if (g_app.ime_open) ime_guard = now + 500;
         bool pad_blocked = now < ime_guard;
-        /* Крестовина как клавиатура: шаг сразу при нажатии, автоповтор — только если держать
-           дольше 400 мс, дальше раз в 120 мс. Без паузы обычное нажатие (~200 мс) давало два шага. */
         /* диагностика «фантомных» нажатий: каждое изменение кнопок, крестовины и стиков в лог */
         if (pad && g_cfg.debug) {
             static uint32_t raw_prev;
@@ -262,38 +321,38 @@ int main(int argc, char *argv[])
                 if (abs(v - ax_prev[a]) > 12000) { log_printf("pad axis %d = %d", a, v); ax_prev[a] = v; }
             }
         }
-        static int hat_prev = -1;
-        int d = hat_dir();
+        uint8_t dm = dpad_mask();
+        int16_t lx = 0, ly = 0;
+        read_left_stick(&lx, &ly);
+        int d = input_dir_from_pad(dm, lx, ly, rep.dir);
         if (pad_blocked) {
-            for (int b = 0; b < 20; b++) btn(b);   /* только обновляем «предыдущее» состояние кнопок */
-            hat_prev = d;                          /* зажатое во время клавиатуры не должно сработать */
-        } else if (d != hat_prev) {
-            hat_prev = d;
-            if (d >= 0) { on_screen_key(DIR_KEYS[d]); last_input = now + 400; }
-        } else if (d >= 0 && (int32_t)(now - last_input) >= 0) {
-            on_screen_key(DIR_KEYS[d]);
-            last_input = now + 120;
+            for (int b = 0; b < 24; b++) btn(b);   /* только обновляем «предыдущее» состояние кнопок */
+            input_repeat_reset(&rep, d);           /* зажатое во время клавиатуры не должно сработать */
+        } else {
+            InputAction da = input_repeat_tick(&rep, d, now);
+            if (da != ACT_NONE) on_action(da);
         }
         int sk = srv_take_key();
-        if (sk) log_printf("key %d screen %d sel %d", sk, g_app.screen, g_app.sel);
+        if (sk) log_printf("key %d screen %d sel %d sidebar=%d", sk, g_app.screen, g_app.sel, g_app.sidebar_focus ? 1 : 0);
         switch (sk) {
-        case 1: on_screen_key(SDLK_UP); break;
-        case 2: on_screen_key(SDLK_DOWN); break;
-        case 3: on_screen_key(SDLK_RETURN); break;
-        case 4: if (g_app.ime_open) sceImeDialogAbort(); else on_screen_key(SDLK_ESCAPE); break;   /* отладка: клавиатуру PS4 с Mac иначе не закрыть */
-        case 5: on_screen_key(SDLK_t); break;
-        case 10: on_screen_key(SDLK_s); break;
-        case 11: on_screen_key(SDLK_PAGEUP); break;
-        case 12: on_screen_key(SDLK_PAGEDOWN); break;
-        case 6: on_screen_key(SDLK_LEFT); break;
-        case 7: on_screen_key(SDLK_RIGHT); break;
-        case 8: on_screen_key(SDLK_LSHIFT); break;
-        case 9: on_screen_key(SDLK_RSHIFT); break;
+        case 1: on_action(ACT_UP); break;
+        case 2: on_action(ACT_DOWN); break;
+        case 3: on_action(ACT_CONFIRM); break;
+        case 4: if (g_app.ime_open) sceImeDialogAbort(); else on_action(ACT_BACK); break;   /* отладка: клавиатуру PS4 с Mac иначе не закрыть */
+        case 5: on_action(ACT_TRIANGLE); break;
+        case 10: on_action(ACT_SQUARE); break;
+        case 11: on_action(ACT_L2); break;
+        case 12: on_action(ACT_R2); break;
+        case 13: on_action(ACT_OPTIONS); break;
+        case 6: on_action(ACT_LEFT); break;
+        case 7: on_action(ACT_RIGHT); break;
+        case 8: on_action(ACT_L1); break;
+        case 9: on_action(ACT_R1); break;
         default: break;
         }
 
         char sq[96];
-        if (srv_take_search(sq, sizeof sq)) screens_search(sq);
+        if (srv_take_search(sq, sizeof sq)) { g_app.sidebar_focus = false; screens_search(sq); }
 
         if (srv_take_shot()) {
             char p[64];
@@ -302,14 +361,15 @@ int main(int argc, char *argv[])
         }
 
         if (pad_blocked) goto pad_done;
-        if (btn(0)) on_screen_key(SDLK_RETURN);
-        if (btn(1)) on_screen_key(SDLK_ESCAPE);
-        if (btn(2)) on_screen_key(SDLK_s);   /* □ — поиск */
-        if (btn(3)) on_screen_key(SDLK_t);   /* △ — обновить / удалить */
-        if (btn(18)) on_screen_key(SDLK_PAGEUP);     /* L2 (OpenOrbis SDL2 ds4_map[18] = ORBIS_PAD_BUTTON_L2) */
-        if (btn(19)) on_screen_key(SDLK_PAGEDOWN);   /* R2 (OpenOrbis SDL2 ds4_map[19] = ORBIS_PAD_BUTTON_R2) */
-        if (btn(4)) on_screen_key(SDLK_LSHIFT);
-        if (btn(5)) on_screen_key(SDLK_RSHIFT);
+        if (btn(0)) on_action(input_map_face(0, g_cfg.confirm_btn));
+        if (btn(1)) on_action(input_map_face(1, g_cfg.confirm_btn));
+        if (btn(2)) on_action(ACT_SQUARE);
+        if (btn(3)) on_action(ACT_TRIANGLE);
+        if (btn(4)) on_action(ACT_L1);
+        if (btn(5)) on_action(ACT_R1);
+        if (btn(PAD_BTN_OPTIONS)) on_action(ACT_OPTIONS);
+        if (btn(18)) on_action(ACT_L2);     /* L2 (OpenOrbis SDL2 ds4_map[18] = ORBIS_PAD_BUTTON_L2) */
+        if (btn(19)) on_action(ACT_R2);     /* R2 (OpenOrbis SDL2 ds4_map[19] = ORBIS_PAD_BUTTON_R2) */
 pad_done:;
 
         uint32_t t0 = SDL_GetTicks();

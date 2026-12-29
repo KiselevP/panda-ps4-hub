@@ -77,5 +77,5 @@ EOF
   install) ftp_put "$2" /data/pkg/upload.pkg; echo "залито, ставь через Debug Settings -> /data/pkg/upload.pkg" ;;
   deploy)  cd "$APP" && ./build.sh >/dev/null && \
            ftp_put "build/IV0000-BREW00201_00-PS4HUB0000000000.pkg" /data/pkg/ps4hub.pkg && echo "залито" ;;
-  *)       echo "log | crash | shot | key <up|down|ok|back|refresh|prev|next> | install <pkg> | build | deploy" ;;
+  *)       echo "log | crash | shot | key <up|down|left|right|ok|back|square|triangle|options|l1|r1|l2|r2> | install <pkg> | build | deploy" ;;
 esac

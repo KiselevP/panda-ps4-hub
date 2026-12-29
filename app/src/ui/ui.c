@@ -10,6 +10,7 @@
 #include "sys/goldhen.h"
 #include "sys/log.h"
 #include "sys/wishlist.h"
+#include "sys/config.h"
 #include "dl.h"
 #include "ui/stb_image.h"
 
@@ -19,6 +20,196 @@ Font *g_font_small;
 
 static SDL_Surface *s_fb;   /* ARGB-бэкбуфер */
 static SDL_Surface *s_win;  /* экран консоли */
+static SDL_Surface *s_glyphs[GLYPH_COUNT];
+
+static const struct { Screen s; const char *name; } NAV[] = {
+    { SCREEN_CATALOG,   "Каталог" },
+    { SCREEN_SEARCH,    "Поиск" },
+    { SCREEN_WISHLIST,  "Хочу поиграть" },
+    { SCREEN_DOWNLOADS, "Загрузки" },
+    { SCREEN_LIBRARY,   "Установлено" },
+    { SCREEN_FILES,     "Файлы" },
+    { SCREEN_SETTINGS,  "Настройки" },
+};
+
+int ui_nav_count(void)
+{
+    return (int)(sizeof NAV / sizeof NAV[0]);
+}
+
+Screen ui_nav_screen(int idx)
+{
+    int n = ui_nav_count();
+    if (idx < 0 || idx >= n) return SCREEN_CATALOG;
+    return NAV[idx].s;
+}
+
+int ui_nav_index(Screen s)
+{
+    int n = ui_nav_count();
+    for (int i = 0; i < n; i++) if (NAV[i].s == s) return i;
+    return 0;
+}
+
+static void put_px(SDL_Surface *s, int x, int y, uint32_t rgb, int a)
+{
+    if (a <= 0 || x < 0 || y < 0 || x >= s->w || y >= s->h) return;
+    if (a > 255) a = 255;
+    uint32_t *p = (uint32_t *)((uint8_t *)s->pixels + y * s->pitch) + x;
+    *p = SDL_MapRGBA(s->format, (rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff, (uint8_t)a);
+}
+
+static void over_px(SDL_Surface *s, int x, int y, uint32_t rgb, float cov)
+{
+    if (cov <= 0.0f || x < 0 || y < 0 || x >= s->w || y >= s->h) return;
+    if (cov > 1.0f) cov = 1.0f;
+    const SDL_PixelFormat *f = s->format;
+    uint32_t *p = (uint32_t *)((uint8_t *)s->pixels + y * s->pitch) + x;
+    uint32_t c = *p;
+    int da = (int)((c & f->Amask) >> f->Ashift);
+    int dr = (int)((c & f->Rmask) >> f->Rshift);
+    int dg = (int)((c & f->Gmask) >> f->Gshift);
+    int db = (int)((c & f->Bmask) >> f->Bshift);
+    int sr = (rgb >> 16) & 0xff, sg = (rgb >> 8) & 0xff, sb = rgb & 0xff;
+    float sa = cov;
+    float fd = (float)da / 255.0f;
+    float oa = sa + fd * (1.0f - sa);
+    if (oa <= 0.001f) { *p = 0; return; }
+    int nr = (int)((sr * sa + dr * fd * (1.0f - sa)) / oa + 0.5f);
+    int ng = (int)((sg * sa + dg * fd * (1.0f - sa)) / oa + 0.5f);
+    int nb = (int)((sb * sa + db * fd * (1.0f - sa)) / oa + 0.5f);
+    int na = (int)(oa * 255.0f + 0.5f);
+    *p = SDL_MapRGBA(f, (uint8_t)nr, (uint8_t)ng, (uint8_t)nb, (uint8_t)(na > 255 ? 255 : na));
+}
+
+static float seg_dist(float px, float py, float ax, float ay, float bx, float by)
+{
+    float abx = bx - ax, aby = by - ay;
+    float apx = px - ax, apy = py - ay;
+    float len2 = abx * abx + aby * aby;
+    float t = len2 > 0.0f ? (apx * abx + apy * aby) / len2 : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float dx = px - (ax + abx * t), dy = py - (ay + aby * t);
+    return sqrtf(dx * dx + dy * dy);
+}
+
+static float clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+
+static SDL_Surface *make_face_glyph(PadGlyph g)
+{
+    const int sz = 30;
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, sz, sz, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!s) return NULL;
+    SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_BLEND);
+    const float c = sz * 0.5f;
+    const float r_out = 14.0f, r_in = 12.6f;
+    uint32_t sym_col = 0x6fa8ff;
+    if (g == GLYPH_CIRCLE) sym_col = 0xf06e78;
+    else if (g == GLYPH_SQUARE) sym_col = 0xe07ab8;
+    else if (g == GLYPH_TRIANGLE) sym_col = 0x4ad49a;
+
+    for (int y = 0; y < sz; y++) {
+        for (int x = 0; x < sz; x++) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float d = sqrtf((px - c) * (px - c) + (py - c) * (py - c));
+            float cov_bg = clamp01(r_out - d + 0.5f);
+            if (cov_bg <= 0.0f) { put_px(s, x, y, 0, 0); continue; }
+            float cov_bd = clamp01(r_out - d + 0.5f) * (1.0f - clamp01(r_in - d + 0.5f));
+            over_px(s, x, y, 0x202530, cov_bg);
+            over_px(s, x, y, 0x424b5f, cov_bd);
+
+            float sd = 99.0f;
+            if (g == GLYPH_CROSS) {
+                float d1 = seg_dist(px, py, c - 5.5f, c - 5.5f, c + 5.5f, c + 5.5f);
+                float d2 = seg_dist(px, py, c + 5.5f, c - 5.5f, c - 5.5f, c + 5.5f);
+                sd = d1 < d2 ? d1 : d2;
+            } else if (g == GLYPH_CIRCLE) {
+                sd = fabsf(d - 6.3f);
+            } else if (g == GLYPH_SQUARE) {
+                float d1 = seg_dist(px, py, c - 5.5f, c - 5.5f, c + 5.5f, c - 5.5f);
+                float d2 = seg_dist(px, py, c + 5.5f, c - 5.5f, c + 5.5f, c + 5.5f);
+                float d3 = seg_dist(px, py, c + 5.5f, c + 5.5f, c - 5.5f, c + 5.5f);
+                float d4 = seg_dist(px, py, c - 5.5f, c + 5.5f, c - 5.5f, c - 5.5f);
+                sd = d1 < d2 ? d1 : d2;
+                if (d3 < sd) sd = d3;
+                if (d4 < sd) sd = d4;
+            } else if (g == GLYPH_TRIANGLE) {
+                float tx = c, ty = c - 6.2f;
+                float lx = c - 6.2f, ly = c + 4.8f;
+                float rx = c + 6.2f, ry = c + 4.8f;
+                float d1 = seg_dist(px, py, tx, ty, rx, ry);
+                float d2 = seg_dist(px, py, rx, ry, lx, ly);
+                float d3 = seg_dist(px, py, lx, ly, tx, ty);
+                sd = d1 < d2 ? d1 : d2;
+                if (d3 < sd) sd = d3;
+            }
+            float cov_sym = clamp01(1.35f - sd + 0.5f);
+            if (cov_sym > 0.0f) over_px(s, x, y, sym_col, cov_sym);
+        }
+    }
+    return s;
+}
+
+static SDL_Surface *make_pill_glyph(const char *label, int min_w)
+{
+    int tw = font_width(g_font_small, label);
+    int w = tw + 18;
+    if (w < min_w) w = min_w;
+    const int h = 28;
+    const float rad = 7.0f;
+    SDL_Surface *s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!s) return NULL;
+    SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_BLEND);
+    float hw = w * 0.5f - rad - 0.5f;
+    float hh = h * 0.5f - rad - 0.5f;
+    float cx = w * 0.5f, cy = h * 0.5f;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            float dx = fabsf((x + 0.5f) - cx) - hw;
+            float dy = fabsf((y + 0.5f) - cy) - hh;
+            float qx = dx > 0.0f ? dx : 0.0f;
+            float qy = dy > 0.0f ? dy : 0.0f;
+            float m = dx > dy ? dx : dy;
+            float sdf = sqrtf(qx * qx + qy * qy) + (m < 0.0f ? m : 0.0f) - rad;
+            float cov_bg = clamp01(-sdf + 0.5f);
+            if (cov_bg <= 0.0f) { put_px(s, x, y, 0, 0); continue; }
+            float cov_bd = clamp01(-sdf + 0.5f) * (1.0f - clamp01(-sdf - 1.3f + 0.5f));
+            over_px(s, x, y, 0x202530, cov_bg);
+            over_px(s, x, y, 0x4b556b, cov_bd);
+        }
+    }
+    int ty = (h - font_line_height(g_font_small)) / 2 - 1;
+    if (ty < 0) ty = 0;
+    font_draw(g_font_small, s, (w - tw) / 2, ty, 0xd8dee9, label);
+    return s;
+}
+
+static void init_pad_glyphs(void)
+{
+    s_glyphs[GLYPH_CROSS]    = make_face_glyph(GLYPH_CROSS);
+    s_glyphs[GLYPH_CIRCLE]   = make_face_glyph(GLYPH_CIRCLE);
+    s_glyphs[GLYPH_SQUARE]   = make_face_glyph(GLYPH_SQUARE);
+    s_glyphs[GLYPH_TRIANGLE] = make_face_glyph(GLYPH_TRIANGLE);
+    s_glyphs[GLYPH_L1]       = make_pill_glyph("L1", 38);
+    s_glyphs[GLYPH_R1]       = make_pill_glyph("R1", 38);
+    s_glyphs[GLYPH_L2]       = make_pill_glyph("L2", 38);
+    s_glyphs[GLYPH_R2]       = make_pill_glyph("R2", 38);
+    s_glyphs[GLYPH_OPTIONS]  = make_pill_glyph("OPTIONS", 98);
+    s_glyphs[GLYPH_DPAD]     = make_pill_glyph("D-PAD", 74);
+    s_glyphs[GLYPH_LR]       = make_pill_glyph("← →", 56);
+    s_glyphs[GLYPH_UD]       = make_pill_glyph("↑ ↓", 52);
+}
+
+int ui_pad_icon(int x, int y, PadGlyph g)
+{
+    g = input_resolve_glyph(g, g_cfg.confirm_btn);
+    if (g < 0 || g >= GLYPH_COUNT || !s_glyphs[g]) return 0;
+    SDL_Surface *ic = s_glyphs[g];
+    SDL_Rect dst = { x, y + (30 - ic->h) / 2, ic->w, ic->h };
+    SDL_BlitSurface(ic, NULL, s_fb, &dst);
+    return ic->w;
+}
 
 static uint32_t col(uint32_t rgb, int a)
 {
@@ -35,6 +226,7 @@ bool ui_init(SDL_Surface *fb)
     g_font_big   = font_open("/app0/assets/font_bold.ttf", 44);
     g_font_small = font_open("/app0/assets/font.ttf", 24);
     log_printf("fonts %p %p %p", (void*)g_font, (void*)g_font_big, (void*)g_font_small);
+    if (g_font && g_font_big && g_font_small) init_pad_glyphs();
     return g_font && g_font_big && g_font_small;
 }
 
@@ -151,22 +343,53 @@ void ui_footer(const char *hint)
 {
     SDL_Rect r = { SIDEBAR_W, g_app.H - FOOTER_H, g_app.W - SIDEBAR_W, FOOTER_H };
     ui_fill(r, COLOR_BG);
-    ui_text(SIDEBAR_W + 40, r.y + 18, 0xb4bccb, hint);   /* подсказки по кнопкам — крупно и светлее */
+    if (hint && hint[0]) ui_text(SIDEBAR_W + 40, r.y + 18, 0xb4bccb, hint);   /* подсказки по кнопкам — крупно и светлее */
+}
+
+void ui_footer_hints(const UiHint *hints, int count)
+{
+    SDL_Rect r = { SIDEBAR_W, g_app.H - FOOTER_H, g_app.W - SIDEBAR_W, FOOTER_H };
+    ui_fill(r, COLOR_BG);
+    ui_fill((SDL_Rect){ r.x, r.y, r.w, 1 }, COLOR_LINE);
+    int x = SIDEBAR_W + 40;
+    int iy = r.y + (FOOTER_H - 30) / 2 - 2;
+    int ty = r.y + (FOOTER_H - font_line_height(g_font_small)) / 2 - 2;
+    for (int i = 0; i < count; i++) {
+        if (!hints[i].label || !hints[i].label[0]) continue;
+        if (hints[i].glyph != GLYPH_NONE) {
+            x += ui_pad_icon(x, iy, hints[i].glyph);
+            if (hints[i].glyph2 != GLYPH_NONE) {
+                x += 4;
+                x += ui_pad_icon(x, iy, hints[i].glyph2);
+            }
+            x += 10;
+        }
+        ui_text_f(g_font_small, x, ty, 0xc3cbd8, hints[i].label);
+        x += font_width(g_font_small, hints[i].label) + 32;
+        if (x > g_app.W - 60) break;
+    }
+}
+
+void ui_sidebar_footer(void)
+{
+    static const UiHint H[] = {
+        { GLYPH_UD,       GLYPH_NONE, "раздел" },
+        { GLYPH_CONFIRM,  GLYPH_NONE, "открыть" },
+        { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+        { GLYPH_BACK,     GLYPH_NONE, "к экрану" },
+    };
+    ui_footer_hints(H, (int)(sizeof H / sizeof H[0]));
 }
 
 void ui_sidebar(void)
 {
     ui_fill((SDL_Rect){ 0, 0, SIDEBAR_W, g_app.H }, COLOR_PANEL);
+    ui_fill((SDL_Rect){ SIDEBAR_W - 1, 0, 1, g_app.H }, g_app.sidebar_focus ? COLOR_ACCENT : COLOR_LINE);
 
     ui_text_f(g_font_small, 34, 18, COLOR_DIM, "Panda");   /* Panda Project */
     ui_round((SDL_Rect){ 34, 64, 14, 14 }, 7, COLOR_ACCENT);
     ui_text_f(g_font_big, 58, 44, COLOR_TEXT, "PS4 Hub");
 
-    static const struct { Screen s; const char *name; } NAV[] = {
-        { SCREEN_CATALOG, "Каталог" }, { SCREEN_SEARCH, "Поиск" }, { SCREEN_WISHLIST, "Хочу поиграть" },
-        { SCREEN_DOWNLOADS, "Загрузки" }, { SCREEN_LIBRARY, "Установлено" },
-        { SCREEN_FILES, "Файлы" }, { SCREEN_SETTINGS, "Настройки" },
-    };
     int active_dl = 0;
     for (int i = 0; i < dl_count(); i++) {
         DlState st = dl_state(dl_get(i));
@@ -176,10 +399,16 @@ void ui_sidebar(void)
     Screen cur = g_app.screen == SCREEN_ITEM ? g_app.item_from : g_app.screen;
     int y = 136;
     for (size_t i = 0; i < sizeof NAV / sizeof NAV[0]; i++) {
-        bool on = cur == NAV[i].s;
+        bool is_cur = cur == NAV[i].s;
+        bool is_foc = g_app.sidebar_focus && (int)i == g_app.sidebar_sel;
         SDL_Rect r = { 20, y, SIDEBAR_W - 40, 60 };
-        if (on) ui_round(r, 30, COLOR_PANEL2);
-        if (on) ui_round((SDL_Rect){ r.x + 18, r.y + 24, 12, 12 }, 6, COLOR_ACCENT);
+        if (is_foc) {
+            ui_round_outline(r, 30, 3, COLOR_ACCENT, 0x202d46);
+            ui_round((SDL_Rect){ r.x + 18, r.y + 24, 12, 12 }, 6, COLOR_ACCENT);
+        } else if (is_cur) {
+            ui_round(r, 30, COLOR_PANEL2);
+            ui_round((SDL_Rect){ r.x + 18, r.y + 24, 12, 12 }, 6, g_app.sidebar_focus ? COLOR_DIM : COLOR_ACCENT);
+        }
 
         int badge_n = 0;
         uint32_t badge_bg = COLOR_ACCENT;
@@ -197,8 +426,11 @@ void ui_sidebar(void)
             ui_round((SDL_Rect){ bx, r.y + 10, bw, 30 }, 15, badge_bg);
             ui_text_f(g_font_small, bx + (bw - tw) / 2, r.y + 14, 0xffffff, n);
             max_text_w = bx - 8 - (r.x + 44) + 20;   /* ui_clip_text сам отнимает 20 на «…» */
+        } else if (is_foc) {
+            ui_text_f(g_font_small, r.x + r.w - 26, r.y + 14, COLOR_ACCENT, "›");
         }
-        ui_clip_text(r.x + 44, r.y + 12, max_text_w > 40 ? max_text_w : 40, on ? COLOR_TEXT : COLOR_DIM, NAV[i].name);
+        uint32_t tc = is_foc ? 0xffffff : (is_cur ? (g_app.sidebar_focus ? 0xc3cbd8 : COLOR_TEXT) : COLOR_DIM);
+        ui_clip_text(r.x + 44, r.y + 12, max_text_w > 40 ? max_text_w : 40, tc, NAV[i].name);
         y += 68;
     }
 
@@ -436,7 +668,10 @@ void ui_draw(void)
 {
     ui_fill((SDL_Rect){ 0, 0, g_app.W, g_app.H }, COLOR_BG);
     ui_draw_screen();
-    if (!screens_fullscreen()) ui_sidebar();
+    if (!screens_fullscreen()) {
+        if (g_app.sidebar_focus) ui_sidebar_footer();
+        ui_sidebar();
+    }
     ui_status_bar();
     SDL_BlitSurface(s_fb, NULL, s_win, NULL);
 }

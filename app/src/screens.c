@@ -35,9 +35,32 @@ static Job *s_detail_job;
 static CatalogItem s_item;           /* открытая карточка (копия: списки могут смениться) */
 static int s_pick = -1;              /* окно выбора озвучки: -1 закрыто, 0 — без неё, i+1 — s_detail->voices[i] */
 static int s_view = -1;              /* открытый на весь экран скриншот */
-static Download *s_fl;               /* «Загрузки» → □: выбор файлов этой загрузки */
+static int s_item_row;               /* карточка: 0 — кнопки, 1 — скриншоты */
+static int s_item_col;               /* карточка, ряд 0: 0 — Скачать, 1 — Хочу поиграть */
+static int s_item_shot;              /* карточка, ряд 1: индекс скриншота */
+static Download *s_fl;               /* «Загрузки» → □/OPTIONS: выбор файлов этой загрузки */
 static bool s_fl_on[256];
 static int s_fl_sel, s_fl_top;
+
+/* Единое контекстное меню по OPTIONS (в стиле PlayStation Store / Библиотеки PS4). */
+enum {
+    CX_OPEN,
+    CX_WISH,
+    CX_REFRESH,
+    CX_SEARCH,
+    CX_CLASSICS,
+    CX_DL_TOGGLE,
+    CX_DL_FILES,
+    CX_DL_REMOVE,
+    CX_LIB_DELETE,
+    CX_LIB_REFRESH
+};
+static int      s_ctx[8];
+static int      s_ctx_n;
+static int      s_ctx_sel = -1;
+static Screen   s_ctx_screen;
+static char     s_ctx_title[160];
+static uint32_t s_ctx_del_until;
 
 /* «[PS4] Stardew Valley (CUSA06840) [1.63]» -> имя «Stardew Valley», версия «1.63». */
 
@@ -189,7 +212,8 @@ static void open_item(const CatalogItem *it, Screen from)
 {
     if (s_detail_job) return;
     if (s_detail) { item_detail_free(s_detail); s_detail = NULL; }
-    s_pick = -1; s_view = -1;
+    s_pick = -1; s_view = -1; s_ctx_sel = -1;
+    s_item_row = 0; s_item_col = 0; s_item_shot = 0;
     free(s_item.title); free(s_item.slug); free(s_item.cover_url);
     s_item = *it;
     s_item.title = strdup(it->title ? it->title : "");
@@ -483,6 +507,11 @@ static void ime_poll(void)
     if (q[0]) start_search(q);   /* пустой ввод — как отмена */
 }
 
+void screens_open_search_ime(void)
+{
+    ime_open(IME_SEARCH);
+}
+
 void screens_ime_files(bool mkdir, const char *init)
 {
     snprintf(s_ime_init, sizeof s_ime_init, "%s", init);
@@ -604,18 +633,18 @@ static void tile_ex(const Grid *g, int i, const char *cover_url, const char *tit
 static void tile(const Grid *g, int i, const char *cover_url, const char *title, const char *meta,
                  const char *badge, uint32_t badge_col)
 {
-    tile_ex(g, i, cover_url, title, meta, badge, badge_col, i == g_app.sel, false);
+    tile_ex(g, i, cover_url, title, meta, badge, badge_col, !g_app.sidebar_focus && i == g_app.sel, false);
 }
 
-/* стрелки по сетке; true — клавиша обработана */
-static bool grid_nav(int key, int count)
+/* стрелки по сетке; true — действие обработано */
+static bool grid_nav(InputAction act, int count)
 {
     if (!count) return false;
-    if (key == SDLK_LEFT && g_app.sel % COLS) { g_app.sel--; return true; }
-    if (key == SDLK_RIGHT && g_app.sel % COLS < COLS - 1 && g_app.sel + 1 < count) { g_app.sel++; return true; }
-    if (key == SDLK_UP && g_app.sel >= COLS) { g_app.sel -= COLS; return true; }
-    if (key == SDLK_DOWN && g_app.sel + COLS < count) { g_app.sel += COLS; return true; }
-    if (key == SDLK_DOWN && g_app.sel / COLS < (count - 1) / COLS) { g_app.sel = count - 1; return true; }
+    if (act == ACT_LEFT && g_app.sel % COLS) { g_app.sel--; return true; }
+    if (act == ACT_RIGHT && g_app.sel % COLS < COLS - 1 && g_app.sel + 1 < count) { g_app.sel++; return true; }
+    if (act == ACT_UP && g_app.sel >= COLS) { g_app.sel -= COLS; return true; }
+    if (act == ACT_DOWN && g_app.sel + COLS < count) { g_app.sel += COLS; return true; }
+    if (act == ACT_DOWN && g_app.sel / COLS < (count - 1) / COLS) { g_app.sel = count - 1; return true; }
     return false;
 }
 
@@ -658,7 +687,7 @@ static void draw_items_grid(ItemAtFn get_item, const void *ctx, int count,
 
 static void draw_list_grid(Catalog *c)
 {
-    draw_items_grid(catalog_item_at, c, c->count, 0, 0, 1.12f, true);
+    draw_items_grid(catalog_item_at, c, c->count, 0, 0, 1.12f, !g_app.sidebar_focus);
 }
 
 static void empty_state(const char *title, const char *hint)
@@ -825,7 +854,211 @@ static void draw_pg_jump(int total)
     snprintf(num, sizeof num, "%d  /  %d", s_pg_jump_val, total > 0 ? total : 1);
     ui_text_f(g_font_big, mx + (mw - font_width(g_font_big, num)) / 2, my + 78, COLOR_ACCENT, num);
     ui_text_center(mx + mw / 2, my + 144, COLOR_DIM, "← →  ±1      ↑ ↓ / L2 R2  ±10");
-    ui_text_center(mx + mw / 2, my + 182, COLOR_TEXT, "✕ перейти      ○ отмена");
+    ui_textf_center(mx + mw / 2, my + 182, COLOR_TEXT, "%s перейти      %s отмена",
+                    input_confirm_sym(g_cfg.confirm_btn), input_back_sym(g_cfg.confirm_btn));
+}
+
+static void ctx_draw(void)
+{
+    if (s_ctx_sel < 0 || s_ctx_n <= 0) return;
+    ui_fill_a((SDL_Rect){ 0, 0, g_app.W, g_app.H }, 0x000000, 160);
+    int mw = 760, mh = 130 + s_ctx_n * 70;
+    SDL_Rect r = { (g_app.W - mw) / 2, (g_app.H - mh) / 2, mw, mh };
+    ui_round_outline(r, 22, 2, COLOR_LINE, COLOR_PANEL);
+    ui_clip_text(r.x + 40, r.y + 32, mw - 80, COLOR_TEXT, s_ctx_title);
+    bool del_confirm = s_ctx_del_until && (int32_t)(s_ctx_del_until - SDL_GetTicks()) > 0;
+    for (int i = 0; i < s_ctx_n; i++) {
+        SDL_Rect row = { r.x + 28, r.y + 100 + i * 70, mw - 56, 60 };
+        bool on = i == s_ctx_sel;
+        int act = s_ctx[i];
+        bool danger = act == CX_DL_REMOVE || act == CX_LIB_DELETE;
+        bool confirm = danger && del_confirm;
+        if (on) ui_round(row, 16, confirm ? COLOR_ERR : COLOR_ACCENT);
+        char label[128] = "";
+        switch (act) {
+        case CX_OPEN:        snprintf(label, sizeof label, "Открыть"); break;
+        case CX_WISH: {
+            const CatalogItem *it = s_ctx_screen == SCREEN_CATALOG && g_app.cat && g_app.sel < g_app.cat->count ? &g_app.cat->items[g_app.sel]
+                                  : s_ctx_screen == SCREEN_SEARCH && g_app.search && g_app.sel < g_app.search->count ? &g_app.search->items[g_app.sel]
+                                  : s_ctx_screen == SCREEN_WISHLIST ? wishlist_get(g_app.sel) : NULL;
+            snprintf(label, sizeof label, "%s", it && wishlist_has(it) ? "Убрать из «Хочу поиграть»" : "Добавить в «Хочу поиграть»");
+            break;
+        }
+        case CX_REFRESH:     snprintf(label, sizeof label, "Обновить страницу"); break;
+        case CX_SEARCH:      snprintf(label, sizeof label, "Новый поиск"); break;
+        case CX_CLASSICS:    snprintf(label, sizeof label, "Классика PS1 / PS2"); break;
+        case CX_DL_TOGGLE: {
+            Download *d = g_app.sel < dl_count() ? dl_get(g_app.sel) : NULL;
+            DlState st = d ? dl_state(d) : DL_ERROR;
+            snprintf(label, sizeof label, "%s", st == DL_PAUSED ? "Продолжить загрузку" : st == DL_DONE || st == DL_ERROR ? "Повторить / установить" : "Пауза");
+            break;
+        }
+        case CX_DL_FILES:    snprintf(label, sizeof label, "Выбрать файлы раздачи"); break;
+        case CX_DL_REMOVE:
+            if (confirm) snprintf(label, sizeof label, "Точно удалить? %s ещё раз", input_confirm_sym(g_cfg.confirm_btn));
+            else snprintf(label, sizeof label, "Удалить загрузку и файлы");
+            break;
+        case CX_LIB_DELETE:
+            if (confirm) snprintf(label, sizeof label, "Точно удалить игру? %s ещё раз", input_confirm_sym(g_cfg.confirm_btn));
+            else snprintf(label, sizeof label, "Удалить игру");
+            break;
+        case CX_LIB_REFRESH: snprintf(label, sizeof label, "Обновить список"); break;
+        }
+        ui_text(row.x + 24, row.y + 13, on ? 0xffffff : danger ? COLOR_ERR : COLOR_TEXT, label);
+    }
+    static const UiHint MH[] = {
+        { GLYPH_CONFIRM, GLYPH_NONE, "выбрать" },
+        { GLYPH_BACK,    GLYPH_NONE, "закрыть" },
+    };
+    ui_footer_hints(MH, 2);
+}
+
+static void ctx_open_for_screen(Screen s)
+{
+    s_ctx_n = 0;
+    s_ctx_del_until = 0;
+    s_ctx_screen = s;
+    snprintf(s_ctx_title, sizeof s_ctx_title, "Действия");
+
+    if (s == SCREEN_CATALOG) {
+        int n = g_app.cat ? g_app.cat->count : 0;
+        if (n > 0 && g_app.sel < n) {
+            char name[140];
+            dl_clean_title(g_app.cat->items[g_app.sel].title, name, sizeof name, NULL, 0);
+            snprintf(s_ctx_title, sizeof s_ctx_title, "%s", name);
+            s_ctx[s_ctx_n++] = CX_OPEN;
+            s_ctx[s_ctx_n++] = CX_WISH;
+        }
+        s_ctx[s_ctx_n++] = CX_REFRESH;
+        s_ctx[s_ctx_n++] = CX_SEARCH;
+    } else if (s == SCREEN_SEARCH) {
+        int n = g_app.search ? g_app.search->count : 0;
+        if (n > 0 && g_app.sel < n) {
+            char name[140];
+            dl_clean_title(g_app.search->items[g_app.sel].title, name, sizeof name, NULL, 0);
+            snprintf(s_ctx_title, sizeof s_ctx_title, "%s", name);
+            s_ctx[s_ctx_n++] = CX_OPEN;
+            s_ctx[s_ctx_n++] = CX_WISH;
+        }
+        s_ctx[s_ctx_n++] = CX_SEARCH;
+        s_ctx[s_ctx_n++] = CX_CLASSICS;
+    } else if (s == SCREEN_WISHLIST) {
+        int n = wishlist_count();
+        const CatalogItem *it = (n > 0 && g_app.sel < n) ? wishlist_get(g_app.sel) : NULL;
+        if (!it) return;
+        char name[140];
+        dl_clean_title(it->title, name, sizeof name, NULL, 0);
+        snprintf(s_ctx_title, sizeof s_ctx_title, "%s", name);
+        s_ctx[s_ctx_n++] = CX_OPEN;
+        s_ctx[s_ctx_n++] = CX_WISH;
+    } else if (s == SCREEN_DOWNLOADS) {
+        int n = dl_count();
+        if (n <= 0 || g_app.sel >= n) return;
+        Download *d = dl_get(g_app.sel);
+        char name[140];
+        dl_clean_title(dl_title(d), name, sizeof name, NULL, 0);
+        snprintf(s_ctx_title, sizeof s_ctx_title, "%s", name);
+        s_ctx[s_ctx_n++] = CX_DL_TOGGLE;
+        if (dl_file_count(d) > 0) s_ctx[s_ctx_n++] = CX_DL_FILES;
+        s_ctx[s_ctx_n++] = CX_DL_REMOVE;
+    } else if (s == SCREEN_LIBRARY) {
+        if (s_lib && g_app.sel < s_lib->count) {
+            snprintf(s_ctx_title, sizeof s_ctx_title, "%s", s_lib->items[g_app.sel].title);
+            s_ctx[s_ctx_n++] = CX_LIB_DELETE;
+        }
+        s_ctx[s_ctx_n++] = CX_LIB_REFRESH;
+    }
+    s_ctx_sel = s_ctx_n > 0 ? 0 : -1;
+}
+
+static void ctx_exec(int act)
+{
+    int prev = s_ctx_sel;
+    Screen s = s_ctx_screen;
+    s_ctx_sel = -1;
+    switch (act) {
+    case CX_OPEN:
+        if (s == SCREEN_CATALOG && g_app.cat && g_app.sel < g_app.cat->count) open_item(&g_app.cat->items[g_app.sel], SCREEN_CATALOG);
+        else if (s == SCREEN_SEARCH && g_app.search && g_app.sel < g_app.search->count) open_item(&g_app.search->items[g_app.sel], SCREEN_SEARCH);
+        else if (s == SCREEN_WISHLIST) {
+            const CatalogItem *it = wishlist_get(g_app.sel);
+            if (it) open_item(it, SCREEN_WISHLIST);
+        }
+        break;
+    case CX_WISH:
+        if (s == SCREEN_CATALOG && g_app.cat && g_app.sel < g_app.cat->count) wishlist_toggle(&g_app.cat->items[g_app.sel]);
+        else if (s == SCREEN_SEARCH && g_app.search && g_app.sel < g_app.search->count) wishlist_toggle(&g_app.search->items[g_app.sel]);
+        else if (s == SCREEN_WISHLIST && wishlist_count() > 0) {
+            wishlist_remove_at(g_app.sel);
+            int nn = wishlist_count();
+            if (g_app.sel >= nn) g_app.sel = nn > 0 ? nn - 1 : 0;
+        }
+        break;
+    case CX_REFRESH:
+        if (!g_app.job) load_catalog(s_cat_idx, g_app.cat ? g_app.cat->page : 1);
+        break;
+    case CX_SEARCH:
+        g_app.screen = SCREEN_SEARCH;
+        g_app.sidebar_sel = ui_nav_index(SCREEN_SEARCH);
+        g_app.sel = 0;
+        ime_open(IME_SEARCH);
+        break;
+    case CX_CLASSICS:
+        start_search("classics");
+        break;
+    case CX_DL_TOGGLE:
+        if (g_app.sel < dl_count()) dl_pause(dl_get(g_app.sel));
+        break;
+    case CX_DL_FILES:
+        if (g_app.sel < dl_count()) {
+            Download *d = dl_get(g_app.sel);
+            if (d && dl_file_count(d)) {
+                s_fl = d; s_fl_sel = s_fl_top = 0;
+                dl_files_get(d, s_fl_on);
+            } else app_error("Торрент ещё не получен — подождите");
+        }
+        break;
+    case CX_DL_REMOVE:
+        if (!s_ctx_del_until || (int32_t)(SDL_GetTicks() - s_ctx_del_until) >= 0) {
+            s_ctx_del_until = SDL_GetTicks() + 5000;
+            s_ctx_sel = prev;
+            return;
+        }
+        s_ctx_del_until = 0;
+        if (g_app.sel < dl_count()) {
+            dl_remove(g_app.sel);
+            app_status("Загрузка удалена");
+            if (g_app.sel >= dl_count()) g_app.sel = dl_count() - 1;
+            if (g_app.sel < 0) g_app.sel = 0;
+        }
+        break;
+    case CX_LIB_DELETE:
+        if (!s_lib || g_app.sel >= s_lib->count || s_del_job) break;
+        if (!strcmp(s_lib->items[g_app.sel].tid, "BREW00201")) { app_error("Себя удалить нельзя — удалите с главного экрана"); break; }
+        if (!s_ctx_del_until || (int32_t)(SDL_GetTicks() - s_ctx_del_until) >= 0) {
+            s_ctx_del_until = SDL_GetTicks() + 5000;
+            s_ctx_sel = prev;
+            return;
+        }
+        s_ctx_del_until = 0;
+        snprintf(s_del_tid, sizeof s_del_tid, "%s", s_lib->items[g_app.sel].tid);
+        s_del_until = 0;
+        s_del_job = job_start(del_job, s_del_tid);
+        if (!s_del_job) app_error("Не удалось начать удаление");
+        break;
+    case CX_LIB_REFRESH:
+        screens_start_library();
+        break;
+    }
+}
+
+static bool ctx_action(InputAction act)
+{
+    if (act == ACT_UP) { s_ctx_sel = (s_ctx_sel + s_ctx_n - 1) % s_ctx_n; s_ctx_del_until = 0; }
+    else if (act == ACT_DOWN) { s_ctx_sel = (s_ctx_sel + 1) % s_ctx_n; s_ctx_del_until = 0; }
+    else if (act == ACT_BACK || act == ACT_OPTIONS) { s_ctx_sel = -1; s_ctx_del_until = 0; }
+    else if (act == ACT_CONFIRM) ctx_exec(s_ctx[s_ctx_sel]);
+    return true;
 }
 
 void screens_draw_catalog(void)
@@ -852,31 +1085,64 @@ void screens_draw_catalog(void)
             int cx = SIDEBAR_W + (g_app.W - SIDEBAR_W) / 2;
             empty_state("Каталог не загрузился", NULL);
             ui_text_wrapped(g_font, cx - 560, g_app.H / 2 + 10, 1120, 3, COLOR_DIM, s_why_job);
-            ui_text_center(cx, g_app.H / 2 + 140, COLOR_DIM, "△ — попробовать ещё раз");
+            ui_text_center(cx, g_app.H / 2 + 140, COLOR_DIM, "OPTIONS — попробовать ещё раз");
         }
-        ui_footer(s_cat_focus == 1 ? "✕ выбрать     ← → категория     ↓ к играм     ○ отмена"
-                                   : "△ обновить     ↑ категории     L1 / R1 разделы");
+        if (s_ctx_sel >= 0) { ctx_draw(); return; }
+        static const UiHint EH[] = {
+            { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+            { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+            { GLYPH_L1,       GLYPH_R1,   "категории" },
+            { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+        };
+        ui_footer_hints(EH, 4);
         return;
     }
     if (g_app.job) ui_spinner(g_app.W - 70, 46, COLOR_ACCENT);
     if (!g_app.cat->count) {
-        empty_state("В этой категории пока пусто", "Выберите другую категорию выше (↑)");
+        empty_state("В этой категории пока пусто", "Выберите другую категорию (L1 / R1 или ↑)");
         draw_pg_bar(g_app.cat->page, g_app.cat->total_pages);
-        ui_footer(s_cat_focus == 1 ? "✕ выбрать     ← → категория     ↓ назад     L1 / R1 разделы"
-                                   : "↑ категории     □ поиск     L1 / R1 разделы");
+        if (s_ctx_sel >= 0) { ctx_draw(); return; }
+        static const UiHint VH[] = {
+            { GLYPH_L1,       GLYPH_R1,   "категории" },
+            { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+            { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+        };
+        ui_footer_hints(VH, 3);
         return;
     }
 
-    draw_items_grid(catalog_item_at, g_app.cat, g_app.cat->count, 54, 56, 0.94f, s_cat_focus == 0);
+    draw_items_grid(catalog_item_at, g_app.cat, g_app.cat->count, 54, 56, 0.94f, !g_app.sidebar_focus && s_cat_focus == 0);
     draw_pg_bar(g_app.cat->page, g_app.cat->total_pages);
     if (s_pg_jump) draw_pg_jump(g_app.cat->total_pages);
+    if (s_ctx_sel >= 0) { ctx_draw(); return; }
 
-    if (s_cat_focus == 1)
-        ui_footer("✕ выбрать     ← → категория     ↓ к играм     □ поиск");
-    else if (s_cat_focus == 2)
-        ui_footer("✕ перейти     ← → страница     ↑ к играм     L2 / R2 пред./след.");
-    else
-        ui_footer("✕ открыть     △ хочу поиграть     □ поиск     L2 / R2 страницы     ↑ категории");
+    if (s_cat_focus == 1) {
+        static const UiHint CH[] = {
+            { GLYPH_CONFIRM,  GLYPH_NONE, "выбрать" },
+            { GLYPH_LR,       GLYPH_NONE, "категория" },
+            { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+            { GLYPH_BACK,     GLYPH_NONE, "к играм" },
+        };
+        ui_footer_hints(CH, 4);
+    } else if (s_cat_focus == 2) {
+        static const UiHint PH[] = {
+            { GLYPH_CONFIRM,  GLYPH_NONE, "перейти" },
+            { GLYPH_LR,       GLYPH_NONE, "страница" },
+            { GLYPH_L2,       GLYPH_R2,   "пред./след." },
+            { GLYPH_BACK,     GLYPH_NONE, "к играм" },
+        };
+        ui_footer_hints(PH, 4);
+    } else {
+        static const UiHint GH[] = {
+            { GLYPH_CONFIRM,  GLYPH_NONE, "открыть" },
+            { GLYPH_SQUARE,   GLYPH_NONE, "в список" },
+            { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+            { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+            { GLYPH_L1,       GLYPH_R1,   "категории" },
+            { GLYPH_L2,       GLYPH_R2,   "страницы" },
+        };
+        ui_footer_hints(GH, 6);
+    }
 }
 
 void screens_draw_wishlist(void)
@@ -889,12 +1155,24 @@ void screens_draw_wishlist(void)
     if (n > 0) snprintf(sub, sizeof sub, "%d %s", n, games_word(n));
     ui_header("Хочу поиграть", n > 0 ? sub : "Личный список игр");
     if (!n) {
-        empty_state("Список «Хочу поиграть» пуст", "Нажмите △ на любой игре в каталоге, поиске или карточке");
-        ui_footer("□ поиск     L1 / R1 разделы");
+        empty_state("Список «Хочу поиграть» пуст", "Нажмите □ на любой игре в каталоге, поиске или карточке");
+        static const UiHint EH[] = {
+            { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+            { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+        };
+        ui_footer_hints(EH, 2);
         return;
     }
-    draw_items_grid(wishlist_item_at, NULL, n, 0, 0, 1.12f, true);
-    ui_footer("✕ открыть     △ убрать из списка     □ поиск     L1 / R1 разделы");
+    draw_items_grid(wishlist_item_at, NULL, n, 0, 0, 1.12f, !g_app.sidebar_focus);
+    if (s_ctx_sel >= 0) { ctx_draw(); return; }
+    static const UiHint WH[] = {
+        { GLYPH_CONFIRM,  GLYPH_NONE, "открыть" },
+        { GLYPH_SQUARE,   GLYPH_NONE, "убрать" },
+        { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+        { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+        { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+    };
+    ui_footer_hints(WH, 5);
 }
 
 void screens_draw_search(void)
@@ -905,14 +1183,27 @@ void screens_draw_search(void)
     if (s_search_job) { ui_spinner(SIDEBAR_W + (g_app.W - SIDEBAR_W) / 2, g_app.H / 2, COLOR_ACCENT); ui_footer(""); return; }
     if (!g_app.search || !g_app.search->count) {
         empty_state(g_app.search ? "Ничего не нашлось" : "Что ищем?",
-                    "✕ ввести название     △ классика PS1 / PS2, уже собранная для PS4");
-        ui_text_center(SIDEBAR_W + (g_app.W - SIDEBAR_W) / 2, g_app.H / 2 + 60, COLOR_DIM,
-                       "На клавиатуре буква или символ выбирается кнопкой ○");
-        ui_footer("✕ клавиатура     △ классика PS1/PS2     L1 / R1 разделы");
+                    "Нажмите кнопку подтверждения или △, чтобы ввести название");
+        if (s_ctx_sel >= 0) { ctx_draw(); return; }
+        static const UiHint SH[] = {
+            { GLYPH_CONFIRM,  GLYPH_NONE, "клавиатура" },
+            { GLYPH_SQUARE,   GLYPH_NONE, "классика PS1/PS2" },
+            { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+            { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+        };
+        ui_footer_hints(SH, 4);
         return;
     }
     draw_list_grid(g_app.search);
-    ui_footer("✕ открыть     △ хочу поиграть     □ новый поиск     L1 / R1 разделы");
+    if (s_ctx_sel >= 0) { ctx_draw(); return; }
+    static const UiHint RH[] = {
+        { GLYPH_CONFIRM,  GLYPH_NONE, "открыть" },
+        { GLYPH_SQUARE,   GLYPH_NONE, "в список" },
+        { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+        { GLYPH_TRIANGLE, GLYPH_NONE, "новый поиск" },
+        { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+    };
+    ui_footer_hints(RH, 5);
 }
 
 void screens_draw_item(void)
@@ -965,7 +1256,12 @@ void screens_draw_item(void)
         y += 72;
     }
 
-    if (s_detail_job) { ui_spinner(tx + 30, y + 40, COLOR_ACCENT); ui_footer("○ назад"); return; }
+    if (s_detail_job) {
+        ui_spinner(tx + 30, y + 40, COLOR_ACCENT);
+        static const UiHint BH[] = { { GLYPH_BACK, GLYPH_NONE, "назад" } };
+        ui_footer_hints(BH, 1);
+        return;
+    }
 
     if (s_detail && s_detail->voice_n) {
         char vs[160] = "";
@@ -979,20 +1275,38 @@ void screens_draw_item(void)
         ui_text_wrapped(g_font, tx, y, tw, 6, 0xc9ced8, s_detail->desc);
 
     /* скриншоты */
-    if (s_detail && s_detail->shot_n) {
+    bool has_shots = s_detail && s_detail->shot_n > 0;
+    if (has_shots) {
         int sw = (tw - 3 * 16) / 4, sh = sw * 9 / 16, sy = g_app.H - FOOTER_H - 120 - sh - 24;
-        for (int i = 0; i < s_detail->shot_n; i++) cover((SDL_Rect){ tx + i * (sw + 16), sy, sw, sh }, s_detail->shots[i], 10);
+        for (int i = 0; i < s_detail->shot_n; i++) {
+            SDL_Rect sr = { tx + i * (sw + 16), sy, sw, sh };
+            if (!g_app.sidebar_focus && s_item_row == 1 && i == s_item_shot) {
+                ui_round((SDL_Rect){ sr.x - 5, sr.y - 5, sr.w + 10, sr.h + 10 }, 14, COLOR_ACCENT);
+                ui_round((SDL_Rect){ sr.x - 2, sr.y - 2, sr.w + 4, sr.h + 4 }, 11, COLOR_BG);
+            }
+            cover(sr, s_detail->shots[i], 10);
+        }
     }
 
-    /* кнопка */
+    /* кнопки с живым фокусом */
     SDL_Rect btn = { tx, g_app.H - FOOTER_H - 104, 400, 68 };
     Download *d = download_for(it->title);
     const char *label = !ok ? "Прошивка ниже требуемой" : d && dl_state(d) != DL_ERROR && dl_state(d) != DL_DONE ? "Уже качается" : g_cfg.manual_inst ? "Скачать" : "Скачать и установить";
+    bool foc_dl = !g_app.sidebar_focus && s_item_row == 0 && s_item_col == 0;
+    bool foc_lk = !g_app.sidebar_focus && s_item_row == 0 && s_item_col == 1;
+    if (foc_dl) {
+        ui_round((SDL_Rect){ btn.x - 5, btn.y - 5, btn.w + 10, btn.h + 10 }, 39, 0xffffff);
+        ui_round((SDL_Rect){ btn.x - 2, btn.y - 2, btn.w + 4, btn.h + 4 }, 36, COLOR_BG);
+    }
     ui_round(btn, 34, ok ? COLOR_ACCENT : COLOR_PANEL2);
     ui_text_center(btn.x + btn.w / 2, btn.y + 20, ok ? 0xffffff : COLOR_DIM, label);
 
     bool liked = wishlist_has(it);
     SDL_Rect like_btn = { btn.x + btn.w + 16, btn.y, 260, 68 };
+    if (foc_lk) {
+        ui_round((SDL_Rect){ like_btn.x - 5, like_btn.y - 5, like_btn.w + 10, like_btn.h + 10 }, 39, 0xffffff);
+        ui_round((SDL_Rect){ like_btn.x - 2, like_btn.y - 2, like_btn.w + 4, like_btn.h + 4 }, 36, COLOR_BG);
+    }
     ui_round_outline(like_btn, 34, 2, liked ? COLOR_LIKE : 0x3b4252, liked ? COLOR_LIKE : COLOR_PANEL2);
     ui_text_center(like_btn.x + like_btn.w / 2, like_btn.y + 20, liked ? 0xffffff : COLOR_TEXT,
                    liked ? "♥ В списке" : "♡ Хочу поиграть");
@@ -1001,17 +1315,31 @@ void screens_draw_item(void)
     int hint_w = g_app.W - 40 - hint_x;
     if (hint_w > 80) ui_clip_text(hint_x, btn.y + 24, hint_w, COLOR_DIM, "версия и бэкпорт подберутся под прошивку");
 
-    const char *act = g_cfg.manual_inst ? "✕ скачать" : "✕ скачать и установить";
-    const char *wact = liked ? "△ убрать из списка" : "△ хочу поиграть";
-    char foot[160];
-    snprintf(foot, sizeof foot, s_detail && s_detail->shot_n ? "%s     %s     □ скриншоты     ○ назад" : "%s     %s     ○ назад", act, wact);
-    if (s_view < 0) ui_footer(foot);
+    if (s_view < 0 && s_pick < 0) {
+        if (s_item_row == 1 && has_shots) {
+            UiHint IH[] = {
+                { GLYPH_CONFIRM, GLYPH_NONE, "увеличить" },
+                { GLYPH_LR,      GLYPH_NONE, "выбрать" },
+                { GLYPH_SQUARE,  GLYPH_NONE, liked ? "убрать из списка" : "в список" },
+                { GLYPH_BACK,    GLYPH_NONE, "назад" },
+            };
+            ui_footer_hints(IH, 4);
+        } else {
+            UiHint IH[] = {
+                { GLYPH_CONFIRM, GLYPH_NONE, s_item_col == 1 ? (liked ? "убрать из списка" : "в список") : (g_cfg.manual_inst ? "скачать" : "скачать и установить") },
+                { GLYPH_LR,      GLYPH_NONE, "выбрать" },
+                { GLYPH_SQUARE,  GLYPH_NONE, liked ? "убрать" : "в список" },
+                { GLYPH_BACK,    GLYPH_NONE, "назад" },
+            };
+            ui_footer_hints(IH, 4);
+        }
+    }
 
     if (s_pick >= 0 && s_detail) {   /* окно выбора озвучки */
         ui_fill_a((SDL_Rect){ 0, 0, g_app.W, g_app.H }, 0x000000, 160);
         int n = s_detail->voice_n + 1, w = 820, h = 150 + n * 76;
         SDL_Rect r = { (g_app.W - w) / 2, (g_app.H - h) / 2, w, h };
-        ui_round(r, 22, COLOR_PANEL);
+        ui_round_outline(r, 22, 2, COLOR_LINE, COLOR_PANEL);
         ui_text_f(g_font_big, r.x + 40, r.y + 32, COLOR_TEXT, "Озвучка");
         for (int i = 0; i < n; i++) {
             SDL_Rect row = { r.x + 28, r.y + 110 + i * 76, w - 56, 64 };
@@ -1019,7 +1347,11 @@ void screens_draw_item(void)
             ui_textf(row.x + 24, row.y + 16, i == s_pick ? 0xffffff : COLOR_TEXT, "%s",
                      i ? s_detail->voices[i - 1] : "Без русской озвучки (официальный патч)");
         }
-        ui_footer("✕ скачать с этой озвучкой     ○ отмена");
+        static const UiHint PH[] = {
+            { GLYPH_CONFIRM, GLYPH_NONE, "скачать с этой озвучкой" },
+            { GLYPH_BACK,    GLYPH_NONE, "отмена" },
+        };
+        ui_footer_hints(PH, 2);
     }
 
     /* скриншот на весь экран */
@@ -1028,9 +1360,14 @@ void screens_draw_item(void)
         int h = g_app.H - FOOTER_H - 40, w = h * 16 / 9;
         if (w > g_app.W - 80) { w = g_app.W - 80; h = w * 9 / 16; }
         cover((SDL_Rect){ (g_app.W - w) / 2, 20, w, h }, s_detail->shots[s_view], 0);
-        char hint[96];
-        snprintf(hint, sizeof hint, "%d / %d     ← → листать     ○ закрыть", s_view + 1, s_detail->shot_n);
-        ui_text_center(g_app.W / 2, g_app.H - FOOTER_H + 18, 0xb4bccb, hint);
+        char cnt_lbl[32];
+        snprintf(cnt_lbl, sizeof cnt_lbl, "%d / %d", s_view + 1, s_detail->shot_n);
+        UiHint VH[] = {
+            { GLYPH_LR,   GLYPH_NONE, "листать" },
+            { GLYPH_L1,   GLYPH_R1,   cnt_lbl },
+            { GLYPH_BACK, GLYPH_NONE, "закрыть" },
+        };
+        ui_footer_hints(VH, 3);
     }
 }
 
@@ -1055,18 +1392,23 @@ static void draw_files_pick(void)
         ui_clip_text(row.x + 64, row.y + 10, row.w - 260, i == s_fl_sel ? COLOR_TEXT : COLOR_DIM, dl_file_path(s_fl, i));
         ui_text_right(row.x + row.w - 20, row.y + 10, COLOR_DIM, sz);
     }
-    ui_footer("✕ отметить     □ применить     ○ отмена");
+    static const UiHint FH[] = {
+        { GLYPH_CONFIRM, GLYPH_NONE, "отметить" },
+        { GLYPH_SQUARE,  GLYPH_NONE, "применить" },
+        { GLYPH_BACK,    GLYPH_NONE, "отмена" },
+    };
+    ui_footer_hints(FH, 3);
 }
 
-/* Окно выбора файлов. true — клавиша съедена. */
-static bool files_pick_key(int key)
+/* Окно выбора файлов. true — действие съедено. */
+static bool files_pick_action(InputAction act)
 {
     int n = dl_file_count(s_fl);
-    if (key == SDLK_UP && s_fl_sel > 0) s_fl_sel--;
-    else if (key == SDLK_DOWN && s_fl_sel + 1 < n) s_fl_sel++;
-    else if (key == SDLK_RETURN && n) s_fl_on[s_fl_sel] = !s_fl_on[s_fl_sel];
-    else if (key == SDLK_ESCAPE) s_fl = NULL;
-    else if (key == SDLK_s) { if (dl_files_set(s_fl, s_fl_on)) { s_fl = NULL; app_status("Выбор файлов сохранён"); } }
+    if (act == ACT_UP && s_fl_sel > 0) s_fl_sel--;
+    else if (act == ACT_DOWN && s_fl_sel + 1 < n) s_fl_sel++;
+    else if (act == ACT_CONFIRM && n) s_fl_on[s_fl_sel] = !s_fl_on[s_fl_sel];
+    else if (act == ACT_BACK || act == ACT_OPTIONS) s_fl = NULL;
+    else if (act == ACT_SQUARE) { if (dl_files_set(s_fl, s_fl_on)) { s_fl = NULL; app_status("Выбор файлов сохранён"); } }
     return true;
 }
 
@@ -1076,7 +1418,11 @@ void screens_draw_downloads(void)
     ui_header("Загрузки", n ? NULL : NULL);
     if (!n) {
         empty_state("Загрузок нет", g_cfg.manual_inst ? "Откройте игру в каталоге и нажмите «Скачать»" : "Откройте игру в каталоге и нажмите «Скачать и установить»");
-        ui_footer("L1 / R1 разделы");
+        static const UiHint EH[] = {
+            { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+            { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+        };
+        ui_footer_hints(EH, 2);
         return;
     }
     int x = SIDEBAR_W + 40, w = g_app.W - x - 40, rh = 136, top = HEADER_H + 8;
@@ -1087,8 +1433,9 @@ void screens_draw_downloads(void)
         Download *d = dl_get(i);
         SDL_Rect r = { x, top + (i - g_app.scroll) * (rh + 16), w, rh };
         bool sel = i == g_app.sel;
-        ui_round(r, 18, sel ? COLOR_PANEL2 : COLOR_PANEL);
-        if (sel) ui_round((SDL_Rect){ r.x, r.y + 20, 5, r.h - 40 }, 2, COLOR_ACCENT);
+        bool active_sel = sel && !g_app.sidebar_focus;
+        ui_round(r, 18, active_sel ? COLOR_PANEL2 : COLOR_PANEL);
+        if (sel) ui_round((SDL_Rect){ r.x, r.y + 20, 5, r.h - 40 }, 2, active_sel ? COLOR_ACCENT : COLOR_DIM);
         SDL_Rect cv = { r.x + 20, r.y + 14, 84, 108 };
         if (!dl_cover(d)[0] || !ui_cover(dl_cover(d), cv, 10, sel ? COLOR_PANEL2 : COLOR_PANEL)) ui_round(cv, 10, COLOR_LINE);
 
@@ -1119,7 +1466,15 @@ void screens_draw_downloads(void)
         if (right[0]) ui_text_f(g_font_small, r.x + r.w - 28 - font_width(g_font_small, right), r.y + 94, COLOR_DIM, right);
     }
     if (s_fl) { draw_files_pick(); return; }
-    ui_footer("✕ пауза / продолжить     □ файлы     △ удалить с файлами     L1 / R1 разделы");
+    if (s_ctx_sel >= 0) { ctx_draw(); return; }
+    static const UiHint DH[] = {
+        { GLYPH_CONFIRM, GLYPH_NONE, "пауза / продолжить" },
+        { GLYPH_SQUARE,  GLYPH_NONE, "файлы" },
+        { GLYPH_OPTIONS, GLYPH_NONE, "меню" },
+        { GLYPH_L2,      GLYPH_R2,   "±5" },
+        { GLYPH_BACK,    GLYPH_NONE, "меню слева" },
+    };
+    ui_footer_hints(DH, 5);
 }
 
 void screens_draw_library(void)
@@ -1140,7 +1495,13 @@ void screens_draw_library(void)
         const char *badge = !del ? NULL : s_del_job ? "Удаление…" : SDL_GetTicks() < s_del_until ? "Удалить?" : NULL;
         tile(&g, i, url, it->title, meta, badge, COLOR_ERR);
     }
-    ui_footer("□ удалить игру     △ обновить список     L1 / R1 разделы");
+    if (s_ctx_sel >= 0) { ctx_draw(); return; }
+    static const UiHint LH[] = {
+        { GLYPH_OPTIONS,  GLYPH_NONE, "меню" },
+        { GLYPH_TRIANGLE, GLYPH_NONE, "поиск" },
+        { GLYPH_BACK,     GLYPH_NONE, "меню слева" },
+    };
+    ui_footer_hints(LH, 3);
 }
 
 void screens_draw_homebrew(void) { ui_header("Homebrew", NULL); }
@@ -1270,7 +1631,15 @@ static void rate_str(int kb, char *o, size_t n)
     else snprintf(o, n, "%d МБ/с", kb / 1024);
 }
 
-int screens_settings_rows(void) { return s_page == 2 ? NET_MAX : s_page == 3 ? 7 : s_page == 1 ? 10 : 8; }
+int screens_settings_rows(void) { return s_page == 2 ? NET_MAX : s_page == 3 ? 7 : s_page == 1 ? 10 : 9; }
+
+static bool settings_row_cycles(int row)
+{
+    if (s_page == 1) return true;
+    if (s_page == 3) return row == 0;
+    if (s_page == 0) return row == 0 || row == 1 || row == 6 || row == 7;
+    return false;
+}
 
 bool screens_settings_back(void)
 {
@@ -1326,10 +1695,12 @@ void screens_settings_toggle(int row, int dir)
         if (g_cfg.dl_dir[0]) { g_cfg.dl_dir[0] = 0; next = 0; }   /* своя папка из «Файлов» → по кругу с начала */
         if (next == 0) g_cfg.dl_root[0] = 0;
         else snprintf(g_cfg.dl_root, sizeof g_cfg.dl_root, "%s", s_usb[next - 1].path);
-    } else if (row == 7) {
+    } else if (row == 8) {
         if (upd_state() == UPD_AVAILABLE || upd_state() == UPD_ERROR) upd_download();
         if (upd_state() != UPD_DOWNLOADING) upd_check(false);
         return;
+    } else if (row == 7) {
+        g_cfg.confirm_btn = (g_cfg.confirm_btn + dir + 3) % 3;
     } else if (row == 6) {
         g_cfg.debug = !g_cfg.debug;
     } else {   /* по кругу: ставить и удалять → ставить и оставлять → только скачивать */
@@ -1355,11 +1726,15 @@ static void draw_rows(SetRow *rows, int n, int x, int y, int w)
     for (int i = top; i < n && i < top + vis; i++) {
         SDL_Rect r = { x, y + (i - top) * 100, w, 88 };
         bool sel = g_app.sel == i;
-        ui_round(r, 18, sel ? COLOR_PANEL2 : COLOR_PANEL);
-        if (sel) ui_round((SDL_Rect){ r.x, r.y + 18, 5, r.h - 36 }, 2, COLOR_ACCENT);
+        bool active_sel = sel && !g_app.sidebar_focus;
+        ui_round(r, 18, active_sel ? COLOR_PANEL2 : COLOR_PANEL);
+        if (sel) ui_round((SDL_Rect){ r.x, r.y + 18, 5, r.h - 36 }, 2, active_sel ? COLOR_ACCENT : COLOR_DIM);
         ui_text(r.x + 28, r.y + 14, COLOR_TEXT, rows[i].label);
         ui_text_f(g_font_small, r.x + 28, r.y + 52, COLOR_DIM, rows[i].hint);
-        ui_text_right(r.x + r.w - 28, r.y + 28, rows[i].color ? rows[i].color : COLOR_ACCENT, rows[i].value);
+        char val[176];
+        if (active_sel && settings_row_cycles(i)) snprintf(val, sizeof val, "‹  %s  ›", rows[i].value);
+        else snprintf(val, sizeof val, "%s", rows[i].value);
+        ui_text_right(r.x + r.w - 28, r.y + 28, rows[i].color ? rows[i].color : COLOR_ACCENT, val);
     }
 }
 
@@ -1399,7 +1774,12 @@ void screens_draw_settings(void)
         else if (g_cfg.seed_min < 60) snprintf(rows[9].value, sizeof rows[9].value, "%d мин", g_cfg.seed_min);
         else snprintf(rows[9].value, sizeof rows[9].value, "%d ч", g_cfg.seed_min / 60);
         draw_rows(rows, 10, x, y, w);
-        ui_footer("✕ / ← → изменить     ○ назад");
+        static const UiHint SH1[] = {
+            { GLYPH_LR,   GLYPH_NONE, "изменить" },
+            { GLYPH_L2,   GLYPH_R2,   "±5" },
+            { GLYPH_BACK, GLYPH_NONE, "назад" },
+        };
+        ui_footer_hints(SH1, 3);
         return;
     }
     if (s_page == 2) {
@@ -1412,7 +1792,11 @@ void screens_draw_settings(void)
             strncat(rows[i].value, "  ›", sizeof rows[i].value - strlen(rows[i].value) - 1);
         }
         draw_rows(rows, NET_MAX, x, y, w);
-        ui_footer("✕ настроить     ○ назад");
+        static const UiHint SH2[] = {
+            { GLYPH_CONFIRM, GLYPH_NONE, "настроить" },
+            { GLYPH_BACK,    GLYPH_NONE, "назад" },
+        };
+        ui_footer_hints(SH2, 2);
         return;
     }
     if (s_page == 3) {
@@ -1442,17 +1826,26 @@ void screens_draw_settings(void)
             ui_fill_a((SDL_Rect){ 0, 0, g_app.W, g_app.H }, 0x000000, 160);
             int vis = s_scan_n < 8 ? s_scan_n : 8, top = s_scan_sel >= vis ? s_scan_sel - vis + 1 : 0, mw = 760, mh = 130 + vis * 70;
             SDL_Rect r = { (g_app.W - mw) / 2, (g_app.H - mh) / 2, mw, mh };
-            ui_round(r, 22, COLOR_PANEL);
+            ui_round_outline(r, 22, 2, COLOR_LINE, COLOR_PANEL);
             ui_textf(r.x + 40, r.y + 32, COLOR_TEXT, "Найдено серверов: %d", s_scan_n);
             for (int i = top; i < s_scan_n && i < top + vis; i++) {
                 SDL_Rect row = { r.x + 28, r.y + 100 + (i - top) * 70, mw - 56, 60 };
                 if (i == s_scan_sel) ui_round(row, 16, COLOR_ACCENT);
                 ui_text(row.x + 24, row.y + 13, i == s_scan_sel ? 0xffffff : COLOR_TEXT, s_scan_ip[i]);
             }
-            ui_footer("✕ выбрать     ○ закрыть");
+            static const UiHint SCH[] = {
+                { GLYPH_CONFIRM, GLYPH_NONE, "выбрать" },
+                { GLYPH_BACK,    GLYPH_NONE, "закрыть" },
+            };
+            ui_footer_hints(SCH, 2);
             return;
         }
-        ui_footer("✕ изменить     ← → тип     ○ назад");
+        static const UiHint SH3[] = {
+            { GLYPH_CONFIRM, GLYPH_NONE, "изменить" },
+            { GLYPH_LR,      GLYPH_NONE, "тип" },
+            { GLYPH_BACK,    GLYPH_NONE, "назад" },
+        };
+        ui_footer_hints(SH3, 3);
         return;
     }
 
@@ -1502,13 +1895,24 @@ void screens_draw_settings(void)
     snprintf(rows[5].value, sizeof rows[5].value, nn ? "Подключено: %d  ›" : "Нет  ›", nn);
     rows[6].label = "Режим отладки"; rows[6].hint = "Управление и файлы приложения с компьютера по сети (порт 8787)";
     snprintf(rows[6].value, sizeof rows[6].value, "%s", g_cfg.debug ? "Включён" : "Выключен");
+    rows[7].label = "Кнопка подтверждения"; rows[7].hint = "Как в системе PS4 или фиксированная раскладка ✕ / ○";
+    snprintf(rows[7].value, sizeof rows[7].value, "%s",
+             g_cfg.confirm_btn == 1 ? "✕ (Крестик)" :
+             g_cfg.confirm_btn == 2 ? "○ (Кружок)" :
+             input_system_circle_ok() ? "Как в системе (○)" : "Как в системе (✕)");
     /* прошивка, память и версия уже есть в боковой панели — их место заняло обновление */
-    rows[7].label = "Обновление приложения"; rows[7].hint = "Скачивается в /data/pkg — ставить: меню GoldHEN → Package Installer";
-    upd_text(rows[7].value, sizeof rows[7].value);
+    rows[8].label = "Обновление приложения"; rows[8].hint = "Скачивается в /data/pkg — ставить: меню GoldHEN → Package Installer";
+    upd_text(rows[8].value, sizeof rows[8].value);
     UpdState us = upd_state();
-    rows[7].color = us == UPD_AVAILABLE || us == UPD_DONE ? COLOR_OK : us == UPD_ERROR ? COLOR_ERR : 0;
-    draw_rows(rows, 8, x, y, w);
-    ui_footer("✕ / ← → изменить     L1 / R1 разделы");
+    rows[8].color = us == UPD_AVAILABLE || us == UPD_DONE ? COLOR_OK : us == UPD_ERROR ? COLOR_ERR : 0;
+    draw_rows(rows, 9, x, y, w);
+    static const UiHint SH0[] = {
+        { GLYPH_CONFIRM, GLYPH_NONE, "выбрать" },
+        { GLYPH_LR,      GLYPH_NONE, "изменить" },
+        { GLYPH_L2,      GLYPH_R2,   "±5" },
+        { GLYPH_BACK,    GLYPH_NONE, "меню слева" },
+    };
+    ui_footer_hints(SH0, 4);
 }
 
 static void start_download(const char *voice)
@@ -1520,17 +1924,23 @@ static void start_download(const char *voice)
     if (dl_add(tor, s_item.title, s_detail->cover ? s_detail->cover : s_item.cover_url, voice)) app_status("Добавлено в загрузки");
     else app_error("Очередь переполнена");
     g_app.screen = SCREEN_DOWNLOADS;
+    g_app.sidebar_sel = ui_nav_index(SCREEN_DOWNLOADS);
     g_app.sel = dl_count() - 1;
 }
 
 bool screens_fullscreen(void) { return g_app.screen == SCREEN_ITEM && s_view >= 0; }
 
-/* ---- клавиши экранов с сеткой; true — обработано ---- */
+/* ---- действия на всех экранах (кроме Файлов); false — уйти в сайдбар ---- */
 
-bool screens_key(int key)
+bool screens_action(InputAction act)
 {
     Screen s = g_app.screen;
     if (g_app.ime_open) return true;
+
+    if (s_ctx_sel >= 0) {
+        if (s_ctx_screen != s) { s_ctx_sel = -1; s_ctx_del_until = 0; }
+        else return ctx_action(act);
+    }
 
     if (s == SCREEN_CATALOG) {
         int n = g_app.cat ? g_app.cat->count : 0;
@@ -1538,44 +1948,67 @@ bool screens_key(int key)
         int tot_p = g_app.cat && g_app.cat->total_pages > 0 ? g_app.cat->total_pages : 1;
 
         if (s_pg_jump) {
-            if (key == SDLK_LEFT && s_pg_jump_val > 1) s_pg_jump_val--;
-            else if (key == SDLK_RIGHT && s_pg_jump_val < tot_p) s_pg_jump_val++;
-            else if (key == SDLK_UP || key == SDLK_PAGEDOWN) {
+            if (act == ACT_LEFT && s_pg_jump_val > 1) s_pg_jump_val--;
+            else if (act == ACT_RIGHT && s_pg_jump_val < tot_p) s_pg_jump_val++;
+            else if (act == ACT_UP || act == ACT_R2) {
                 s_pg_jump_val += 10;
                 if (s_pg_jump_val > tot_p) s_pg_jump_val = tot_p;
-            } else if (key == SDLK_DOWN || key == SDLK_PAGEUP) {
+            } else if (act == ACT_DOWN || act == ACT_L2) {
                 s_pg_jump_val -= 10;
                 if (s_pg_jump_val < 1) s_pg_jump_val = 1;
-            } else if (key == SDLK_RETURN) {
+            } else if (act == ACT_CONFIRM) {
                 int target = s_pg_jump_val;
                 s_pg_jump = false;
                 load_catalog(s_cat_idx, target);
-            } else if (key == SDLK_ESCAPE) {
+            } else if (act == ACT_BACK) {
                 s_pg_jump = false;
             }
             return true;
         }
 
-        if (key == SDLK_PAGEUP && g_app.cat && cur_p > 1 && !g_app.job) {
+        if (act == ACT_L1 && !g_app.job) {
+            int cnt = cat_count();
+            if (cnt > 0) load_catalog((s_cat_idx + cnt - 1) % cnt, 1);
+            return true;
+        }
+        if (act == ACT_R1 && !g_app.job) {
+            int cnt = cat_count();
+            if (cnt > 0) load_catalog((s_cat_idx + 1) % cnt, 1);
+            return true;
+        }
+        if (act == ACT_L2 && g_app.cat && cur_p > 1 && !g_app.job) {
             load_catalog(s_cat_idx, cur_p - 1);
             return true;
         }
-        if (key == SDLK_PAGEDOWN && g_app.cat && cur_p < tot_p && !g_app.job) {
+        if (act == ACT_R2 && g_app.cat && cur_p < tot_p && !g_app.job) {
             load_catalog(s_cat_idx, cur_p + 1);
+            return true;
+        }
+        if (act == ACT_TRIANGLE) {
+            g_app.screen = SCREEN_SEARCH;
+            g_app.sidebar_sel = ui_nav_index(SCREEN_SEARCH);
+            g_app.sel = 0;
+            g_app.scroll = 0;
+            ime_open(IME_SEARCH);
+            return true;
+        }
+        if (act == ACT_OPTIONS) {
+            ctx_open_for_screen(SCREEN_CATALOG);
             return true;
         }
 
         if (s_cat_focus == 1) {
-            if (key == SDLK_LEFT && s_cat_hover > 0) { s_cat_hover--; return true; }
-            if (key == SDLK_RIGHT && s_cat_hover + 1 < cat_count()) { s_cat_hover++; return true; }
-            if (key == SDLK_DOWN || key == SDLK_ESCAPE) {
+            if (act == ACT_LEFT) {
+                if (s_cat_hover > 0) { s_cat_hover--; return true; }
+                return false;
+            }
+            if (act == ACT_RIGHT && s_cat_hover + 1 < cat_count()) { s_cat_hover++; return true; }
+            if (act == ACT_DOWN || act == ACT_BACK) {
                 s_cat_focus = 0;
                 s_cat_hover = s_cat_idx;
                 return true;
             }
-            if (key == SDLK_RETURN && !g_app.job) { load_catalog(s_cat_hover, 1); return true; }
-            if (key == SDLK_t && !g_app.job) { load_catalog(s_cat_hover, 1); return true; }
-            if (key == SDLK_s) { g_app.screen = SCREEN_SEARCH; g_app.sel = 0; ime_open(IME_SEARCH); return true; }
+            if (act == ACT_CONFIRM && !g_app.job) { load_catalog(s_cat_hover, 1); return true; }
             return true;
         }
 
@@ -1583,10 +2016,15 @@ bool screens_key(int key)
             PgBtn btns[16];
             int cnt = build_pg_buttons(cur_p, tot_p, btns, 16);
             if (s_pg_sel < 0 || s_pg_sel >= cnt) s_pg_sel = pg_find_cur_idx(btns, cnt, cur_p);
-            if (key == SDLK_LEFT)  { s_pg_sel = pg_step(btns, cnt, s_pg_sel, -1); return true; }
-            if (key == SDLK_RIGHT) { s_pg_sel = pg_step(btns, cnt, s_pg_sel, 1); return true; }
-            if (key == SDLK_UP || key == SDLK_ESCAPE) { s_cat_focus = 0; return true; }
-            if (key == SDLK_RETURN && !g_app.job) {
+            if (act == ACT_LEFT) {
+                int next = pg_step(btns, cnt, s_pg_sel, -1);
+                if (next == s_pg_sel) return false;
+                s_pg_sel = next;
+                return true;
+            }
+            if (act == ACT_RIGHT) { s_pg_sel = pg_step(btns, cnt, s_pg_sel, 1); return true; }
+            if (act == ACT_UP || act == ACT_BACK) { s_cat_focus = 0; return true; }
+            if (act == ACT_CONFIRM && !g_app.job) {
                 PgBtn *b = &btns[s_pg_sel];
                 if (b->type == PG_JUMP && tot_p > 1) {
                     s_pg_jump = true;
@@ -1596,125 +2034,202 @@ bool screens_key(int key)
                 }
                 return true;
             }
-            if (key == SDLK_s) { g_app.screen = SCREEN_SEARCH; g_app.sel = 0; ime_open(IME_SEARCH); return true; }
             return true;
         }
 
-        if (key == SDLK_UP && (n == 0 || g_app.sel < COLS)) {
+        if (act == ACT_UP && (n == 0 || g_app.sel < COLS)) {
             s_cat_focus = 1;
             s_cat_hover = s_cat_idx;
             return true;
         }
-        if (n > 0 && grid_nav(key, n)) return true;
-        if (key == SDLK_DOWN && g_app.cat) {
+        if (n > 0 && grid_nav(act, n)) return true;
+        if (act == ACT_LEFT || act == ACT_BACK) return false;
+        if (act == ACT_DOWN && g_app.cat) {
             PgBtn btns[16];
             int cnt = build_pg_buttons(cur_p, tot_p, btns, 16);
             s_pg_sel = pg_find_cur_idx(btns, cnt, cur_p);
             s_cat_focus = 2;
             return true;
         }
-        if (key == SDLK_RETURN && n) { open_item(&g_app.cat->items[g_app.sel], SCREEN_CATALOG); return true; }
-        if (key == SDLK_t) {
-            if (n > 0) wishlist_toggle(&g_app.cat->items[g_app.sel]);
-            else if (!g_app.job) load_catalog(s_cat_idx, cur_p);
-            return true;
-        }
-        if (key == SDLK_s) { g_app.screen = SCREEN_SEARCH; g_app.sel = 0; ime_open(IME_SEARCH); return true; }
-        return false;
+        if (act == ACT_CONFIRM && n) { open_item(&g_app.cat->items[g_app.sel], SCREEN_CATALOG); return true; }
+        if (act == ACT_SQUARE && n > 0) { wishlist_toggle(&g_app.cat->items[g_app.sel]); return true; }
+        return true;
     }
+
     if (s == SCREEN_DOWNLOADS) {
         if (s_fl) {
             bool gone = true;   /* загрузку могли удалить */
             for (int i = 0; i < dl_count(); i++) gone &= dl_get(i) != s_fl;
             if (gone) s_fl = NULL;
-            else return files_pick_key(key);
+            else return files_pick_action(act);
         }
-        if (key == SDLK_s && dl_count()) {
+        int n = dl_count();
+        if (act == ACT_UP && g_app.sel > 0) { g_app.sel--; return true; }
+        if (act == ACT_DOWN && g_app.sel + 1 < n) { g_app.sel++; return true; }
+        if (act == ACT_L2) { g_app.sel = g_app.sel > 5 ? g_app.sel - 5 : 0; return true; }
+        if (act == ACT_R2 && n) { g_app.sel = g_app.sel + 5 < n ? g_app.sel + 5 : n - 1; return true; }
+        if (act == ACT_CONFIRM && n) { dl_pause(dl_get(g_app.sel)); return true; }
+        if (act == ACT_OPTIONS && n) { ctx_open_for_screen(SCREEN_DOWNLOADS); return true; }
+        if (act == ACT_SQUARE && n) {
             Download *d = dl_get(g_app.sel);
             if (!d || !dl_file_count(d)) { app_error("Торрент ещё не получен — подождите"); return true; }
             s_fl = d; s_fl_sel = s_fl_top = 0;
             dl_files_get(d, s_fl_on);
             return true;
         }
-        return false;
+        if (act == ACT_TRIANGLE) {
+            g_app.screen = SCREEN_SEARCH;
+            g_app.sidebar_sel = ui_nav_index(SCREEN_SEARCH);
+            g_app.sel = 0;
+            g_app.scroll = 0;
+            ime_open(IME_SEARCH);
+            return true;
+        }
+        if (act == ACT_LEFT || act == ACT_BACK) return false;
+        return true;
     }
+
     if (s == SCREEN_WISHLIST) {
         int n = wishlist_count();
         if (n > 0 && g_app.sel >= n) g_app.sel = n - 1;
-        if (grid_nav(key, n)) return true;
-        if (key == SDLK_RETURN && n) {
+        if (grid_nav(act, n)) return true;
+        if (act == ACT_LEFT || act == ACT_BACK) return false;
+        if (act == ACT_CONFIRM && n) {
             const CatalogItem *it = wishlist_get(g_app.sel);
             if (it) open_item(it, SCREEN_WISHLIST);
             return true;
         }
-        if (key == SDLK_t && n) {
+        if (act == ACT_SQUARE && n) {
             wishlist_remove_at(g_app.sel);
             int nn = wishlist_count();
             if (g_app.sel >= nn) g_app.sel = nn > 0 ? nn - 1 : 0;
             return true;
         }
-        if (key == SDLK_s) { g_app.screen = SCREEN_SEARCH; g_app.sel = 0; ime_open(IME_SEARCH); return true; }
-        return false;
+        if (act == ACT_OPTIONS && n) { ctx_open_for_screen(SCREEN_WISHLIST); return true; }
+        if (act == ACT_TRIANGLE) {
+            g_app.screen = SCREEN_SEARCH;
+            g_app.sidebar_sel = ui_nav_index(SCREEN_SEARCH);
+            g_app.sel = 0;
+            g_app.scroll = 0;
+            ime_open(IME_SEARCH);
+            return true;
+        }
+        return true;
     }
+
     if (s == SCREEN_SEARCH) {
         int n = g_app.search ? g_app.search->count : 0;
-        if (grid_nav(key, n)) return true;
-        if (key == SDLK_RETURN && n) { open_item(&g_app.search->items[g_app.sel], SCREEN_SEARCH); return true; }
-        if (key == SDLK_RETURN || key == SDLK_s) { ime_open(IME_SEARCH); return true; }
-        if (key == SDLK_t) {
+        if (grid_nav(act, n)) return true;
+        if (act == ACT_LEFT || act == ACT_BACK) return false;
+        if (act == ACT_CONFIRM && n) { open_item(&g_app.search->items[g_app.sel], SCREEN_SEARCH); return true; }
+        if (act == ACT_CONFIRM || act == ACT_TRIANGLE) { ime_open(IME_SEARCH); return true; }
+        if (act == ACT_SQUARE) {
             if (n > 0) wishlist_toggle(&g_app.search->items[g_app.sel]);
             else start_search("classics");   /* PS1/PS2, уже собранные в PKG для PS4 */
             return true;
         }
-        return false;
+        if (act == ACT_OPTIONS) { ctx_open_for_screen(SCREEN_SEARCH); return true; }
+        return true;
     }
+
     if (s == SCREEN_ITEM) {
+        int shots = s_detail ? s_detail->shot_n : 0;
         if (s_view >= 0) {   /* просмотр скриншотов */
-            int n = s_detail ? s_detail->shot_n : 0;
-            if (key == SDLK_LEFT && n) s_view = (s_view + n - 1) % n;
-            else if (key == SDLK_RIGHT && n) s_view = (s_view + 1) % n;
-            else if (key == SDLK_ESCAPE || key == SDLK_RETURN || key == SDLK_s) s_view = -1;
+            if ((act == ACT_LEFT || act == ACT_L1 || act == ACT_L2) && shots) s_view = (s_view + shots - 1) % shots;
+            else if ((act == ACT_RIGHT || act == ACT_R1 || act == ACT_R2) && shots) s_view = (s_view + 1) % shots;
+            else if (act == ACT_BACK || act == ACT_CONFIRM || act == ACT_SQUARE) s_view = -1;
             return true;
         }
         if (s_pick >= 0) {
             int n = s_detail ? s_detail->voice_n + 1 : 1;
-            if (key == SDLK_UP) s_pick = (s_pick + n - 1) % n;
-            else if (key == SDLK_DOWN) s_pick = (s_pick + 1) % n;
-            else if (key == SDLK_ESCAPE) s_pick = -1;
-            else if (key == SDLK_RETURN) { start_download(s_pick ? s_detail->voices[s_pick - 1] : ""); s_pick = -1; }
+            if (act == ACT_UP) s_pick = (s_pick + n - 1) % n;
+            else if (act == ACT_DOWN) s_pick = (s_pick + 1) % n;
+            else if (act == ACT_BACK) s_pick = -1;
+            else if (act == ACT_CONFIRM) { start_download(s_pick ? s_detail->voices[s_pick - 1] : ""); s_pick = -1; }
             return true;
         }
-        if (key == SDLK_ESCAPE) { g_app.screen = g_app.item_from; return true; }
-        if (key == SDLK_t) { wishlist_toggle(&s_item); return true; }
-        if (key == SDLK_s && s_detail && s_detail->shot_n && !s_detail_job) { s_view = 0; return true; }
-        if (key == SDLK_RETURN && !s_detail_job) {
-            if (s_detail && s_detail->voice_n) s_pick = 0;   /* сначала спросим про озвучку */
-            else start_download("");
+        if (act == ACT_BACK) {
+            g_app.screen = g_app.item_from;
+            g_app.sidebar_sel = ui_nav_index(g_app.item_from);
+            return true;
+        }
+        if (act == ACT_SQUARE) { wishlist_toggle(&s_item); return true; }
+        if (s_detail_job) return true;
+
+        if (s_item_row == 0) {
+            if (act == ACT_LEFT && s_item_col > 0) s_item_col--;
+            else if (act == ACT_RIGHT && s_item_col == 0) s_item_col = 1;
+            else if (act == ACT_DOWN && shots > 0) {
+                s_item_row = 1;
+                if (s_item_shot >= shots) s_item_shot = 0;
+            } else if (act == ACT_CONFIRM) {
+                if (s_item_col == 1) wishlist_toggle(&s_item);
+                else if (s_detail && s_detail->voice_n) s_pick = 0;   /* сначала спросим про озвучку */
+                else start_download("");
+            }
+        } else {
+            if (act == ACT_UP) s_item_row = 0;
+            else if (act == ACT_LEFT && s_item_shot > 0) s_item_shot--;
+            else if (act == ACT_RIGHT && s_item_shot + 1 < shots) s_item_shot++;
+            else if (act == ACT_CONFIRM && shots > 0) s_view = s_item_shot;
         }
         return true;
     }
-    if (s == SCREEN_SETTINGS && s_page == 3 && s_scan_sel >= 0) {
-        if (key == SDLK_UP && s_scan_sel > 0) s_scan_sel--;
-        else if (key == SDLK_DOWN && s_scan_sel + 1 < s_scan_n) s_scan_sel++;
-        else if (key == SDLK_ESCAPE) s_scan_sel = -1;
-        else if (key == SDLK_RETURN) {
-            NetStore *ns = &g_cfg.net[s_net_i];
-            snprintf(ns->host, sizeof ns->host, "%s", s_scan_ip[s_scan_sel]);
-            cfg_save();
-            vfs_net_reset(s_net_i);
-            s_net_state = 0;
-            s_scan_sel = -1;
-            g_app.sel = ns->path[0] ? 5 : 2;   /* дальше — путь или сразу проверка */
-            app_status("Сервер %s — %s", ns->host, ns->path[0] ? "можно проверить подключение" : "укажите общую папку в «Путь»");
+
+    if (s == SCREEN_SETTINGS) {
+        if (s_page == 3 && s_scan_sel >= 0) {
+            if (act == ACT_UP && s_scan_sel > 0) s_scan_sel--;
+            else if (act == ACT_DOWN && s_scan_sel + 1 < s_scan_n) s_scan_sel++;
+            else if (act == ACT_BACK) s_scan_sel = -1;
+            else if (act == ACT_CONFIRM) {
+                NetStore *ns = &g_cfg.net[s_net_i];
+                snprintf(ns->host, sizeof ns->host, "%s", s_scan_ip[s_scan_sel]);
+                cfg_save();
+                vfs_net_reset(s_net_i);
+                s_net_state = 0;
+                s_scan_sel = -1;
+                g_app.sel = ns->path[0] ? 5 : 2;   /* дальше — путь или сразу проверка */
+                app_status("Сервер %s — %s", ns->host, ns->path[0] ? "можно проверить подключение" : "укажите общую папку в «Путь»");
+            }
+            return true;
+        }
+        int rows_n = screens_settings_rows();
+        if (act == ACT_UP && g_app.sel > 0) { g_app.sel--; return true; }
+        if (act == ACT_DOWN && g_app.sel + 1 < rows_n) { g_app.sel++; return true; }
+        if (act == ACT_L2) { g_app.sel = g_app.sel > 5 ? g_app.sel - 5 : 0; return true; }
+        if (act == ACT_R2 && rows_n > 0) { g_app.sel = g_app.sel + 5 < rows_n ? g_app.sel + 5 : rows_n - 1; return true; }
+        if (act == ACT_LEFT) {
+            if (s_page == 0 && !settings_row_cycles(g_app.sel)) return false;
+            if (s_page == 2) return true;
+            screens_settings_toggle(g_app.sel, -1);
+            return true;
+        }
+        if (act == ACT_CONFIRM || act == ACT_RIGHT) {
+            screens_settings_toggle(g_app.sel, 1);
+            return true;
+        }
+        if (act == ACT_BACK) {
+            if (screens_settings_back()) return true;
+            return false;
         }
         return true;
     }
+
     if (s == SCREEN_LIBRARY) {
         int n = s_lib ? s_lib->count : 0;
-        if (grid_nav(key, n)) return true;
-        if (key == SDLK_t) { screens_start_library(); return true; }
-        if (key == SDLK_s) { lib_delete_press(); return true; }
-        return false;
+        if (grid_nav(act, n)) return true;
+        if (act == ACT_LEFT || act == ACT_BACK) return false;
+        if (act == ACT_OPTIONS || act == ACT_CONFIRM) { ctx_open_for_screen(SCREEN_LIBRARY); return true; }
+        if (act == ACT_SQUARE && n) { lib_delete_press(); return true; }
+        if (act == ACT_TRIANGLE) {
+            g_app.screen = SCREEN_SEARCH;
+            g_app.sidebar_sel = ui_nav_index(SCREEN_SEARCH);
+            g_app.sel = 0;
+            g_app.scroll = 0;
+            ime_open(IME_SEARCH);
+            return true;
+        }
+        return true;
     }
     return false;
 }

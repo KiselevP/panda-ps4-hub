@@ -72,6 +72,8 @@ typedef struct App {
     bool redraw;
     Screen screen;
     Screen prev_screen;
+    bool sidebar_focus;       /* true — фокус в левом меню (сайдбаре) */
+    int  sidebar_sel;         /* выбранный пункт в сайдбаре */
 
     int fw_major, fw_minor;   /* прошивка консоли */
     int inner_fw;             /* inner FW, для инсталлера */
